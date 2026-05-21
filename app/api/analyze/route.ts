@@ -2,11 +2,8 @@ import { NextResponse } from "next/server";
 import Groq from "groq-sdk";
 import { tavily } from "@tavily/core";
 
-// ---------------------------------------------------------------------------
-// Environment validation — fails loudly at startup, never falls back silently
-// ---------------------------------------------------------------------------
-const groqApiKey = 'YOUR_GROQ_KEY_REMOVED';
-const tavilyApiKey = 'YOUR_TAVILY_KEY_REMOVED';
+const groqApiKey = process.env.GROQ_API_KEY;
+const tavilyApiKey = process.env.TAVILY_API_KEY;
 const PYTHON_ENGINE_URL = process.env.PYTHON_ENGINE_URL ?? "http://127.0.0.1:8000";
 
 if (!groqApiKey) throw new Error("GROQ_API_KEY environment variable is not set.");
@@ -16,8 +13,15 @@ const groq = new Groq({ apiKey: groqApiKey });
 const tvly = tavily({ apiKey: tavilyApiKey });
 
 // ---------------------------------------------------------------------------
-// Types
+// Types (Expanded to support Layer 2 ML Metrics)
 // ---------------------------------------------------------------------------
+interface MLTelemetry {
+  lstm_sequence_pattern: string;     // Pattern identification (e.g., "BULLISH_CONSOLIDATION")
+  feature_importance_ranking: string[]; // Top features driving price actions right now
+  finbert_sentiment_score: number;   // Domain-specific news sentiment
+  anomaly_flag: boolean;             // Isolation Forest breakout or volume spike indicator
+}
+
 interface QuantData {
   ticker: string;
   live_price: number;
@@ -36,14 +40,14 @@ interface QuantData {
     volatility_profile: string;
     volume_conviction: string;
   };
+  ml_telemetry: MLTelemetry; // Injected Layer 2 payload
 }
 
 // ---------------------------------------------------------------------------
 // Ticker resolution via LLM — handles any stock, ETF, crypto, futures globally
 // ---------------------------------------------------------------------------
 async function resolveTickerFromQuery(query: string): Promise<string> {
-  // If query already looks like a raw ticker, skip the LLM call entirely
-  const rawTickerMatch = query.trim().match(/^[A-Z]{1,5}([-=][A-Z])?$/);
+  const rawTickerMatch = query.trim().match(/^[A-Z0-9]{1,5}([-=.][A-Z]{1,3})?$/);
   if (rawTickerMatch) return query.trim().toUpperCase();
 
   try {
@@ -56,7 +60,7 @@ Given a user query, extract the most relevant stock/asset ticker symbol.
 
 RULES:
 - Return ONLY a JSON object: {"ticker": "SYMBOL"}
-- Use standard Yahoo Finance ticker format (e.g. AAPL, BTC-USD, GC=F, SI=F, SPY)
+- Use standard Yahoo Finance ticker format (e.g. AAPL, BTC-USD, GC=F, HDFCBANK.NS, RELIANCE.NS)
 - If the query mentions a company name, return its primary exchange ticker
 - If no specific asset is identifiable, return {"ticker": "SPY"} as default
 - Never return explanations, only the JSON object`,
@@ -78,11 +82,9 @@ RULES:
     const parsed = JSON.parse(raw);
     const ticker = parsed?.ticker?.trim().toUpperCase();
 
-    // Sanity check — reject malformed or hallucinated output
     if (ticker && /^[A-Z0-9]{1,6}([-=.][A-Z]{1,3})?$/.test(ticker)) {
       return ticker;
     }
-
     return "SPY";
   } catch {
     return "SPY";
@@ -107,9 +109,9 @@ async function fetchNews(query: string): Promise<string> {
 }
 
 // ---------------------------------------------------------------------------
-// Python quant engine fetch — needs resolved ticker, runs after Phase 1
+// Python quant engine fetch — Now parses tactical Layer 2 ML structures
 // ---------------------------------------------------------------------------
-async function fetchQuantData(assetTicker: string): Promise<QuantData> {
+async function fetchQuantData(assetTicker: string, newsContext: string): Promise<QuantData> {
   const fallback: QuantData = {
     ticker: assetTicker,
     live_price: 0,
@@ -128,13 +130,23 @@ async function fetchQuantData(assetTicker: string): Promise<QuantData> {
       volatility_profile: "STABLE_COMPRESSION",
       volume_conviction: "UNKNOWN",
     },
+    ml_telemetry: {
+      lstm_sequence_pattern: "NEUTRAL_CONTINUATION",
+      feature_importance_ranking: ["RSI", "VOLUME", "ATR"],
+      finbert_sentiment_score: 0.0,
+      anomaly_flag: false
+    }
   };
 
   try {
-    const url = `${PYTHON_ENGINE_URL}/api/v1/analyze?query=${encodeURIComponent(assetTicker)}`;
+    const url = `${PYTHON_ENGINE_URL}/api/v1/analyze`;
+    
+    // Changing to POST so we can pass our freshly scraped Tavily news context 
+    // to the Python microservice for native FinBERT execution.
     const response = await fetch(url, {
-      method: "GET",
+      method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ticker: assetTicker, news: newsContext }),
       signal: AbortSignal.timeout(8000),
     });
 
@@ -159,6 +171,13 @@ async function fetchQuantData(assetTicker: string): Promise<QuantData> {
         volatility_profile: raw.metrics.volatility_profile,
         volume_conviction: raw.execution_signals.volume_conviction,
       },
+      // Safely capture calculated features from Python ML dependencies
+      ml_telemetry: {
+        lstm_sequence_pattern: raw.ml_signals?.lstm_sequence_pattern ?? fallback.ml_telemetry.lstm_sequence_pattern,
+        feature_importance_ranking: raw.ml_signals?.feature_importance_ranking ?? fallback.ml_telemetry.feature_importance_ranking,
+        finbert_sentiment_score: raw.ml_signals?.finbert_sentiment_score ?? fallback.ml_telemetry.finbert_sentiment_score,
+        anomaly_flag: raw.ml_signals?.anomaly_flag ?? fallback.ml_telemetry.anomaly_flag
+      }
     };
   } catch (err) {
     console.error("FastAPI engine unreachable — using fallback defaults:", err);
@@ -179,33 +198,25 @@ export async function POST(request: Request) {
       );
     }
 
-    // -------------------------------------------------------------------------
-    // PHASE 1 — Ticker resolution + news fetch run in parallel
-    // Neither depends on the other so no reason to wait sequentially
-    // -------------------------------------------------------------------------
+    // PHASE 1 — Parallel execution for speed optimization
     const [assetTicker, activeNewsContext] = await Promise.all([
       resolveTickerFromQuery(query),
       fetchNews(query),
     ]);
 
-    // -------------------------------------------------------------------------
-    // PHASE 2 — Python quant engine needs the resolved ticker from Phase 1
-    // -------------------------------------------------------------------------
-    const quantData = await fetchQuantData(assetTicker);
+    // PHASE 2 — Core execution with extracted news payload forwarded to Python's FinBERT module
+    const quantData = await fetchQuantData(assetTicker, activeNewsContext);
 
-    // -------------------------------------------------------------------------
-    // PHASE 3 — LLM narrative synthesis
-    // Receives fully structured, pre-computed data — writes narrative text only
-    // Explicitly blocked from generating or modifying any numerical values
-    // -------------------------------------------------------------------------
+    // PHASE 3 — Immutable LLM Synthesis 
+    // Handcuffs Llama-3 from corrupting statistical or mathematical observations
     const systemPrompt = `You are a quantitative narrative synthesizer comprising three analytical agents:
-1. Sentiment Analyst: Maps live headlines against deterministic momentum indicators.
-2. Revenue Auditor: Evaluates technical ranges and asset price levels.
-3. Risk Officer: Identifies macro pricing traps and volatility compressions.
+1. Sentiment Analyst: Maps live headlines and FinBERT sentiment shifts against deterministic momentum indicators.
+2. Revenue Auditor: Evaluates technical ranges, asset price levels, and ML feature priority lists.
+3. Risk Officer: Identifies macro pricing traps, Isolation Forest anomalies, and sequence tracking states.
 
 ABSOLUTE RULES:
 - You are PROHIBITED from generating, modifying, or inventing any numerical values.
-- All numbers in the output JSON must be copied verbatim from the input payload — never rounded, estimated, or altered.
+- All numbers and boolean states in the output JSON must be copied verbatim from the input payload — never rounded, estimated, or altered.
 - Write only text fields. Numbers come exclusively from the data payload.
 - Return ONLY a raw JSON object. No markdown, no backticks, no preamble.`;
 
@@ -215,28 +226,29 @@ ABSOLUTE RULES:
       sentiment_score: quantData.composite_sentiment_score,
       indicators: quantData.metrics,
       macro: quantData.macro_telemetry,
+      ml_telemetry: quantData.ml_telemetry,
       news: activeNewsContext,
     };
 
     const userPrompt = `Synthesize a structured analysis from this exact data payload:
 ${JSON.stringify(dataPayload, null, 2)}
 
-Return this exact JSON structure. Copy numbers verbatim. Write only the text fields yourself:
+Return this exact JSON structure. Copy numbers and flags verbatim. Write only the text fields yourself:
 {
   "ticker": "${quantData.ticker}",
   "live_price": ${quantData.live_price},
   "sentiment_score": ${quantData.composite_sentiment_score},
   "key_findings": [
-    "Text: RSI (${quantData.metrics.rsi}) and MACD (${quantData.metrics.macd_status}) interaction analysis.",
-    "Text: How current news themes relate to price ($${quantData.live_price}).",
-    "Text: Risk-mitigation takeaway based on volatility state (${quantData.metrics.volatility_profile})."
+    "Text: RSI (${quantData.metrics.rsi}) and MACD (${quantData.metrics.macd_status}) interaction analysis matched against deep sequence structural state (${quantData.ml_telemetry.lstm_sequence_pattern}).",
+    "Text: How current news themes relate to price ($${quantData.live_price}) and the FinBERT domain score (${quantData.ml_telemetry.finbert_sentiment_score}).",
+    "Text: Risk-mitigation takeaway based on volatility profile (${quantData.metrics.volatility_profile}) and Isolation Forest anomaly status (Flagged: ${quantData.ml_telemetry.anomaly_flag})."
   ],
-  "unbiased_check": "Text: 60-second structural health breakdown mapping indicators against news flow.",
+  "unbiased_check": "Text: 60-second structural health breakdown mapping top indicators [${quantData.ml_telemetry.feature_importance_ranking.join(", ")}] against directional data pipeline markers.",
   "macro_context": "Text: How the current liquidity regime (${quantData.macro_telemetry.liquidity_regime}) and VIX level (${quantData.macro_telemetry.vix_close}) affect the outlook.",
   "agent_logs": {
-    "sentiment": "Text: How headline sentiment aligns or conflicts with RSI (${quantData.metrics.rsi}).",
-    "auditor": "Text: MACD status (${quantData.metrics.macd_status}) and price trend strength assessment.",
-    "risk": "Text: Downside assessment using Bollinger Zone (${quantData.metrics.bollinger_zone}), ATR (${quantData.metrics.average_true_range}), and VIX (${quantData.macro_telemetry.vix_close})."
+    "sentiment": "Text: How headline sentiment aligns or conflicts with RSI (${quantData.metrics.rsi}) and FinBERT weight (${quantData.ml_telemetry.finbert_sentiment_score}).",
+    "auditor": "Text: MACD status (${quantData.metrics.macd_status}) and algorithmic ranking importance ranking of metrics.",
+    "risk": "Text: Downside assessment using Bollinger Zone (${quantData.metrics.bollinger_zone}), ATR (${quantData.metrics.average_true_range}), VIX (${quantData.macro_telemetry.vix_close}), and anomaly flags."
   }
 }`;
 

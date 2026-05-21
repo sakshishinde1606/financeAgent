@@ -298,3 +298,72 @@ async def analyze_asset(query: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Engine pipeline failure: {str(e)}")
+    
+
+
+
+
+
+# Add to imports
+from transformers import pipeline
+import threading
+
+# ---------------------------------------------------------------------------
+# FinBERT — load once at startup, reuse on every request
+# Heavy model — loading inside a request would add 10+ seconds of latency
+# ---------------------------------------------------------------------------
+_finbert = None
+_finbert_lock = threading.Lock()
+
+def get_finbert():
+    global _finbert
+    if _finbert is None:
+        with _finbert_lock:
+            if _finbert is None:  # double-check after acquiring lock
+                print("Loading FinBERT model...")
+                _finbert = pipeline(
+                    "text-classification",
+                    model="ProsusAI/finbert",
+                    top_k=None  # returns all three scores: positive, negative, neutral
+                )
+                print("FinBERT ready.")
+    return _finbert
+
+def compute_finbert_score(news_text: str) -> float:
+    """
+    Runs FinBERT on the news context string.
+    Returns a float from -1.0 (very negative) to +1.0 (very positive).
+    Splits text into chunks since FinBERT has a 512 token limit.
+    """
+    if not news_text or news_text.strip() == "":
+        return 0.0
+
+    try:
+        finbert = get_finbert()
+
+        # Split into manageable chunks — FinBERT max is 512 tokens
+        # ~400 chars is a safe character-level approximation
+        chunks = [news_text[i:i+400] for i in range(0, min(len(news_text), 2000), 400)]
+        
+        chunk_scores = []
+        for chunk in chunks:
+            if not chunk.strip():
+                continue
+            results = finbert(chunk)[0]  # list of {label, score} dicts
+            score_map = {r["label"].lower(): r["score"] for r in results}
+            # Convert to scalar: positive=+1, negative=-1, weighted by confidence
+            scalar = (
+                score_map.get("positive", 0.0) * 1.0 +
+                score_map.get("neutral", 0.0) * 0.0 +
+                score_map.get("negative", 0.0) * -1.0
+            )
+            chunk_scores.append(scalar)
+
+        if not chunk_scores:
+            return 0.0
+
+        return round(sum(chunk_scores) / len(chunk_scores), 4)
+
+    except Exception as e:
+        print(f"FinBERT inference failed: {e}")
+        return 0.0
