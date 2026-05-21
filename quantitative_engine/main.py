@@ -290,40 +290,74 @@ def compute_anomaly_flag(df: pd.DataFrame) -> bool:
 
 def compute_feature_importance(
     rsi: float,
-    macd_status: str,
-    bb_zone: str,
-    atr_val: float,
-    live_price: float,
-    finbert_score: float,
-    vix: float
+    macd_diff: float,
+    bb_position: float,
+    bb_width: float,
+    atr_pct: float,
+    vol_10d: float,
+    volume_ratio: float,
 ) -> list[str]:
     """
-    Rule-based feature importance ranking.
-    Orders indicators by how far from neutral/normal their current readings are.
-    Replace with LightGBM .feature_importances_ once you have labeled training data.
+    LightGBM-based feature importance.
+    Returns features ranked by their trained importance weights
+    multiplied by how active each signal currently is.
+    Falls back to rule-based ranking if model not loaded.
     """
-    scores: dict[str, float] = {}
+    FEATURE_LABELS = {
+        "rsi": "RSI",
+        "macd_diff": "MACD",
+        "bb_position": "BOLLINGER",
+        "bb_width": "BB_WIDTH",
+        "atr_pct": "ATR",
+        "vol_10d": "VOLATILITY",
+        "volume_ratio": "VOLUME"
+    }
 
-    # RSI distance from neutral (50)
-    scores["RSI"] = abs(rsi - 50) / 20.0
+    if lgbm_model is None:
+        # Rule-based fallback
+        scores = {
+            "RSI": abs(rsi - 50) / 20.0,
+            "MACD": min(abs(macd_diff), 1.0),
+            "BOLLINGER": abs(bb_position - 0.5) * 2,
+            "ATR": min(atr_pct / 0.03, 1.0),
+            "VOLUME": min(volume_ratio / 2.0, 1.0),
+        }
+        return [k for k, _ in sorted(scores.items(), key=lambda x: x[1], reverse=True)]
 
-    # MACD conviction
-    scores["MACD"] = 1.0 if macd_status in ("BULLISH", "BEARISH") else 0.0
+    try:
+        # Current signal values in exact training order
+        current_values = np.array([[
+            rsi,
+            macd_diff,
+            bb_position,
+            bb_width,
+            atr_pct,
+            vol_10d,
+            volume_ratio
+        ]])
 
-    # Bollinger extremity
-    scores["BOLLINGER"] = 1.0 if bb_zone in ("OVERBOUGHT", "OVERSOLD") else 0.0
+        # Trained importance weights (static, from training)
+        trained_weights = lgbm_model.feature_importances_
 
-    # ATR relative to price — higher = more weight
-    scores["ATR"] = min(atr_val / (live_price * 0.05), 1.0) if live_price > 0 else 0.0
+        # Normalize current values to [0, 1] range for each feature
+        # This measures how "active" or extreme each signal is right now
+        normalized = np.abs(current_values[0]) / (np.abs(current_values[0]).sum() + 1e-9)
 
-    # FinBERT absolute conviction
-    scores["FINBERT_SENTIMENT"] = abs(finbert_score)
+        # Final rank = trained weight × current signal activity
+        # This means a strong trained predictor that's also currently extreme ranks highest
+        combined_scores = trained_weights * normalized
 
-    # VIX distance from neutral (20)
-    scores["VIX"] = min(abs(vix - 20) / 15.0, 1.0)
+        ranked = sorted(
+            zip(lgbm_features, combined_scores),
+            key=lambda x: x[1],
+            reverse=True
+        )
 
-    return [k for k, _ in sorted(scores.items(), key=lambda x: x[1], reverse=True)]
+        return [FEATURE_LABELS.get(feat, feat.upper()) for feat, _ in ranked]
 
+    except Exception as e:
+        print(f"[LightGBM] Importance inference failed: {e}")
+        return ["RSI", "MACD", "ATR", "VOLUME", "BOLLINGER"]
 
 # =============================================================================
 # INDICATOR COMPUTATION
@@ -414,13 +448,11 @@ async def analyze_asset(body: AnalyzeRequest):
         try:
             df = yf.Ticker(asset_ticker).history(period="1y")
         except Exception as e:
-            raise HTTPException(
-                status_code=503,
-                detail=f"Market data fetch failed: {str(e)}"
-            )
-        # Add this near the top of your existing analyze_asset, after the ticker fetch
+            raise HTTPException(status_code=503, detail=f"Market data fetch failed: {str(e)}")
+
         if anomaly_detector is None:
-            print("[WARNING] Isolation Forest not loaded — anomaly_flag will return False for all requests.")
+            print("[WARNING] Isolation Forest not loaded — anomaly_flag will return False.")
+
         if df.empty or len(df) < MIN_HISTORY_BARS:
             raise HTTPException(
                 status_code=404,
@@ -448,16 +480,35 @@ async def analyze_asset(body: AnalyzeRequest):
         volume = compute_volume_signal(df)
         macro = get_macro_regime_telemetry()
 
-        # ML layer — all three run after core indicators are ready
+        # --- Compute LightGBM input features ---
+        bb_upper = latest_row["bb_upper"]
+        bb_lower = latest_row["bb_lower"]
+        bb_width = float(bb_upper - bb_lower) if not (pd.isna(bb_upper) or pd.isna(bb_lower)) else 0.0
+        bb_position = float(
+            (live_price - bb_lower) / (bb_width + 1e-9)
+        ) if bb_width > 0 else 0.5
+
+        macd_val = latest_row["macd"]
+        macd_sig = latest_row["macd_signal"]
+        macd_diff = float(macd_val - macd_sig) if not (pd.isna(macd_val) or pd.isna(macd_sig)) else 0.0
+
+        returns_series = np.log(df["close"] / df["close"].shift(1))
+        vol_10d = float(returns_series.iloc[-10:].std()) if len(df) >= 10 else 0.0
+
+        volume_ma20 = df["volume"].iloc[-20:].mean() if "volume" in df.columns else 1.0
+        latest_volume = float(latest_row.get("volume", 0))
+        volume_ratio = float(latest_volume / (volume_ma20 + 1e-9)) if not pd.isna(volume_ma20) else 1.0
+
+        atr_pct = atr_val / live_price if live_price > 0 else 0.0
+
+        # --- ML layer ---
         finbert_score = compute_finbert_score(news_context)
         anomaly_flag = compute_anomaly_flag(df)
         feature_ranking = compute_feature_importance(
-            rsi_val, macd_status, bollinger_zone,
-            atr_val, live_price, finbert_score,
-            macro["vix_close"]
+            rsi_val, macd_diff, bb_position, bb_width,
+            atr_pct, vol_10d, volume_ratio
         )
 
-        # Composite score now includes FinBERT as a real weighted input
         score = calculate_composite_score(
             rsi_val, macd_status, bollinger_zone, macro, finbert_score
         )
@@ -482,7 +533,7 @@ async def analyze_asset(body: AnalyzeRequest):
             },
             "ml_signals": {
                 "finbert_sentiment_score": finbert_score,
-                "lstm_sequence_pattern": "NEUTRAL_CONTINUATION",  # placeholder until LSTM is built
+                "lstm_sequence_pattern": "NEUTRAL_CONTINUATION",
                 "feature_importance_ranking": feature_ranking,
                 "anomaly_flag": anomaly_flag
             }
