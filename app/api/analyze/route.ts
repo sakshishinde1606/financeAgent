@@ -2,8 +2,8 @@ import { NextResponse } from "next/server";
 import Groq from "groq-sdk";
 import { tavily } from "@tavily/core";
 
-const groqApiKey = process.env.GROQ_API_KEY;
-const tavilyApiKey = process.env.TAVILY_API_KEY;
+const groqApiKey = 'YOUR_GROQ_KEY_REMOVED';
+const tavilyApiKey = 'YOUR_TAVILY_KEY_REMOVED';
 const PYTHON_ENGINE_URL = process.env.PYTHON_ENGINE_URL ?? "http://127.0.0.1:8000";
 
 if (!groqApiKey) throw new Error("GROQ_API_KEY environment variable is not set.");
@@ -42,56 +42,135 @@ interface QuantData {
   };
   ml_telemetry: MLTelemetry; // Injected Layer 2 payload
 }
+async function verifyYahooTicker(ticker: string): Promise<boolean> {
+  try {
+    const res = await fetch(
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=5d`,
+      { signal: AbortSignal.timeout(3000), headers: { "User-Agent": "Mozilla/5.0" } }
+    );
+    if (!res.ok) return false;
+    const data = await res.json();
+    return !!data?.chart?.result?.[0];
+  } catch {
+    return false;
+  }
+}
 
+async function searchYahooTicker(query: string): Promise<string | null> {
+  try {
+    const res = await fetch(
+      `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=5&newsCount=0`,
+      { signal: AbortSignal.timeout(3000), headers: { "User-Agent": "Mozilla/5.0" } }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const quotes = data?.quotes;
+    if (!quotes || quotes.length === 0) return null;
+    const preferred = quotes.find((q: any) => q.quoteType === "EQUITY")
+      ?? quotes.find((q: any) => q.quoteType === "ETF")
+      ?? quotes[0];
+    return preferred?.symbol ?? null;
+  } catch {
+    return null;
+  }
+}
 // ---------------------------------------------------------------------------
 // Ticker resolution via LLM — handles any stock, ETF, crypto, futures globally
 // ---------------------------------------------------------------------------
 async function resolveTickerFromQuery(query: string): Promise<string> {
-  const rawTickerMatch = query.trim().match(/^[A-Z0-9]{1,5}([-=.][A-Z]{1,3})?$/);
+  // If already a raw ticker format, use directly
+  const rawTickerMatch = query.trim().match(/^[A-Z0-9]{1,20}([-=.][A-Z0-9]{1,6})?$/);
   if (rawTickerMatch) return query.trim().toUpperCase();
 
   try {
-    const completion = await groq.chat.completions.create({
+    // STAGE 1 — Ask LLM to extract company/asset NAME, not ticker
+    // LLM is good at understanding natural language intent
+    // Yahoo search is good at finding the actual ticker
+    const nameCompletion = await groq.chat.completions.create({
       messages: [
         {
           role: "system",
-          content: `You are a financial ticker extraction engine.
-Given a user query, extract the most relevant stock/asset ticker symbol.
+          content: `You are a financial query parser.
+Extract the company name, stock name, or financial asset from the user query.
 
 RULES:
-- Return ONLY a JSON object: {"ticker": "SYMBOL"}
-- Use standard Yahoo Finance ticker format (e.g. AAPL, BTC-USD, GC=F, HDFCBANK.NS, RELIANCE.NS)
-- If the query mentions a company name, return its primary exchange ticker
-- If no specific asset is identifiable, return {"ticker": "SPY"} as default
+- Return ONLY a JSON object: {"name": "EXTRACTED NAME", "type": "EQUITY|CRYPTO|COMMODITY|ETF|UNKNOWN"}
+- Extract the raw name as mentioned — do not convert to ticker symbols
+- If the query is a question like "is X safe to buy", extract X
+- If no company or asset is mentioned, return {"name": "SP500", "type": "ETF"}
 - Never return explanations, only the JSON object`,
         },
         {
           role: "user",
-          content: `Extract ticker from: "${query}"`,
+          content: `Extract asset name from: "${query}"`,
         },
       ],
       model: "llama-3.3-70b-versatile",
       temperature: 0,
       response_format: { type: "json_object" },
-      max_tokens: 20,
+      max_tokens: 50,
     });
 
-    const raw = completion.choices[0]?.message?.content;
-    if (!raw) return "SPY";
+    const nameRaw = nameCompletion.choices[0]?.message?.content;
+    if (!nameRaw) return "SPY";
 
-    const parsed = JSON.parse(raw);
-    const ticker = parsed?.ticker?.trim().toUpperCase();
+    const nameParsed = JSON.parse(nameRaw);
+    const extractedName = nameParsed?.name?.trim();
+    const assetType = nameParsed?.type?.trim();
 
-    if (ticker && /^[A-Z0-9]{1,6}([-=.][A-Z]{1,3})?$/.test(ticker)) {
-      return ticker;
+    console.log(`[Ticker Debug] Extracted name: "${extractedName}", type: "${assetType}"`);
+
+    if (!extractedName || extractedName === "SP500") return "SPY";
+
+    // STAGE 2 — Search Yahoo Finance with the extracted name
+    // This handles obscure tickers the LLM wouldn't know
+    const searchResult = await searchYahooTicker(extractedName);
+    console.log(`[Ticker Debug] Yahoo search for "${extractedName}": "${searchResult}"`);
+
+    if (searchResult) {
+      const verified = await verifyYahooTicker(searchResult);
+      console.log(`[Ticker Debug] Verified "${searchResult}": ${verified}`);
+      if (verified) return searchResult;
     }
-    return "SPY";
+
+    // STAGE 3 — Yahoo search failed, try LLM ticker as last resort
+    const tickerCompletion = await groq.chat.completions.create({
+      messages: [
+        {
+          role: "system",
+          content: `You are a financial ticker extraction engine.
+Return ONLY a JSON object: {"ticker": "SYMBOL"}
+Use Yahoo Finance format. For Indian NSE stocks append .NS, BSE append .BO.
+If unknown, return {"ticker": "SPY"}.`,
+        },
+        {
+          role: "user",
+          content: `Ticker symbol for: "${extractedName}"`,
+        },
+      ],
+      model: "llama-3.3-70b-versatile",
+      temperature: 0,
+      response_format: { type: "json_object" },
+      max_tokens: 30,
+    });
+
+    const tickerRaw = tickerCompletion.choices[0]?.message?.content;
+    if (!tickerRaw) return "SPY";
+
+    const tickerParsed = JSON.parse(tickerRaw);
+    const llmTicker = tickerParsed?.ticker?.trim().toUpperCase();
+
+    if (!llmTicker || !/^[A-Z0-9]{1,20}([-=.][A-Z0-9]{1,6})?$/.test(llmTicker)) return "SPY";
+
+    const finalVerified = await verifyYahooTicker(llmTicker);
+    console.log(`[Ticker Debug] LLM fallback ticker "${llmTicker}" verified: ${finalVerified}`);
+
+    return finalVerified ? llmTicker : "SPY";
+
   } catch {
     return "SPY";
   }
-}
-
-// ---------------------------------------------------------------------------
+}// ---------------------------------------------------------------------------
 // News fetch — separated so it can run in parallel with ticker resolution
 // ---------------------------------------------------------------------------
 async function fetchNews(query: string): Promise<string> {
@@ -206,7 +285,17 @@ export async function POST(request: Request) {
 
     // PHASE 2 — Core execution with extracted news payload forwarded to Python's FinBERT module
     const quantData = await fetchQuantData(assetTicker, activeNewsContext);
-
+    if (quantData.live_price === 0) {
+      return NextResponse.json(
+        {
+          error: "Ticker not found",
+          details: `Could not retrieve market data for '${assetTicker}'. The symbol may be incorrect or unavailable on Yahoo Finance.`,
+          resolved_ticker: assetTicker,
+          received_query: query,
+        },
+        { status: 404 }
+      );
+    }
     // PHASE 3 — Immutable LLM Synthesis 
     // Handcuffs Llama-3 from corrupting statistical or mathematical observations
     const systemPrompt = `You are a quantitative narrative synthesizer comprising three analytical agents:
