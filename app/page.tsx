@@ -138,38 +138,25 @@ export default function Home() {
       await delay(900); setLoadingStep(1);
       await delay(900); setLoadingStep(2);
       const [raw] = await Promise.all([apiPromise, delay(600)]);
+      console.log("RAW API RESPONSE:", JSON.stringify(raw, null, 2));
 
       if (raw.error) throw new Error(raw.details || raw.error);
 
       // Map backend response — handle both flat and nested structures
-      const mapped: AnalysisResult = {
-        ticker: raw.ticker || raw.resolved_ticker || "N/A",
-        live_price: raw.live_price ?? 0,
-        sentiment_score: raw.sentiment_score ?? 50,
-        key_findings: raw.key_findings || [],
-        unbiased_check: raw.unbiased_check || "",
-        macro_context: raw.macro_context || "",
-        agent_logs: raw.agent_logs || { sentiment: "", auditor: "", risk: "" },
-        resolved_ticker: raw.resolved_ticker || "",
-        received_query: raw.received_query || q,
-        macro_telemetry: raw.macro_telemetry || {
-          us_10y_yield: 0, vix_close: 0, dxy: 0,
-          dxy_regime: "UNKNOWN", put_call_ratio: 1,
-          options_regime: "NEUTRAL", liquidity_regime: "UNKNOWN",
-          volatility_regime: "UNKNOWN"
-        },
-        indicators: raw.indicators || {
-          rsi: 50, macd_status: "NEUTRAL", bollinger_zone: "NEUTRAL",
-          average_true_range: 0, volatility_profile: "UNKNOWN",
-          volume_conviction: "UNKNOWN"
-        },
-        ml_telemetry: raw.ml_telemetry || {
-          lstm_sequence_pattern: "UNKNOWN",
-          feature_importance_ranking: [],
-          finbert_sentiment_score: 0,
-          anomaly_flag: false
-        },
-      };
+    const mapped: AnalysisResult = {
+      ticker: raw.ticker,
+      live_price: raw.live_price ?? 0,
+      sentiment_score: raw.sentiment_score ?? 50,
+      key_findings: raw.key_findings || [],
+      unbiased_check: raw.unbiased_check || "",
+      macro_context: raw.macro_context || "",
+      agent_logs: raw.agent_logs || { sentiment: "", auditor: "", risk: "" },
+      resolved_ticker: raw.resolved_ticker || "",
+      received_query: raw.received_query || q,
+      macro_telemetry: raw.macro_telemetry,
+      indicators: raw.indicators,
+      ml_telemetry: raw.ml_telemetry,
+    };
 
       setData(mapped);
       setView("dashboard");

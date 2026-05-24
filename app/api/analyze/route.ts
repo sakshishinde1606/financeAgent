@@ -337,16 +337,16 @@ Return this exact JSON structure. Copy numbers and flags verbatim. Write only th
   "live_price": ${quantData.live_price},
   "sentiment_score": ${quantData.composite_sentiment_score},
   "key_findings": [
-    "Text: RSI (${quantData.metrics.rsi}) and MACD (${quantData.metrics.macd_status}) interaction analysis matched against deep sequence structural state (${quantData.ml_telemetry.lstm_sequence_pattern}).",
-    "Text: How current news themes relate to price ($${quantData.live_price}) and the FinBERT domain score (${quantData.ml_telemetry.finbert_sentiment_score}).",
-    "Text: Risk-mitigation takeaway based on volatility profile (${quantData.metrics.volatility_profile}) and Isolation Forest anomaly status (Flagged: ${quantData.ml_telemetry.anomaly_flag})."
+    "RSI (${quantData.metrics.rsi}) and MACD (${quantData.metrics.macd_status}) interaction analysis matched against deep sequence structural state (${quantData.ml_telemetry.lstm_sequence_pattern}).",
+    "How current news themes relate to price ($${quantData.live_price}) and the FinBERT domain score (${quantData.ml_telemetry.finbert_sentiment_score}).",
+    "Risk-mitigation takeaway based on volatility profile (${quantData.metrics.volatility_profile}) and Isolation Forest anomaly status (Flagged: ${quantData.ml_telemetry.anomaly_flag})."
   ],
-  "unbiased_check": "Text: 60-second structural health breakdown mapping top indicators [${quantData.ml_telemetry.feature_importance_ranking.join(", ")}] against directional data pipeline markers.",
-  "macro_context": "Text: How the current liquidity regime (${quantData.macro_telemetry.liquidity_regime}) and VIX level (${quantData.macro_telemetry.vix_close}) affect the outlook.",
+  "unbiased_check": "60-second structural health breakdown mapping top indicators [${quantData.ml_telemetry.feature_importance_ranking.join(", ")}] against directional data pipeline markers.",
+  "macro_context": "How the current liquidity regime (${quantData.macro_telemetry.liquidity_regime}) and VIX level (${quantData.macro_telemetry.vix_close}) affect the outlook.",
   "agent_logs": {
-    "sentiment": "Text: How headline sentiment aligns or conflicts with RSI (${quantData.metrics.rsi}) and FinBERT weight (${quantData.ml_telemetry.finbert_sentiment_score}).",
-    "auditor": "Text: MACD status (${quantData.metrics.macd_status}) and algorithmic ranking importance ranking of metrics.",
-    "risk": "Text: Downside assessment using Bollinger Zone (${quantData.metrics.bollinger_zone}), ATR (${quantData.metrics.average_true_range}), VIX (${quantData.macro_telemetry.vix_close}), and anomaly flags."
+    "sentiment": "How headline sentiment aligns or conflicts with RSI (${quantData.metrics.rsi}) and FinBERT weight (${quantData.ml_telemetry.finbert_sentiment_score}).",
+    "auditor": "MACD status (${quantData.metrics.macd_status}) and algorithmic ranking importance ranking of metrics.",
+    "risk": "Downside assessment using Bollinger Zone (${quantData.metrics.bollinger_zone}), ATR (${quantData.metrics.average_true_range}), VIX (${quantData.macro_telemetry.vix_close}), and anomaly flags."
   }
 }`;
 
@@ -366,7 +366,20 @@ Return this exact JSON structure. Copy numbers and flags verbatim. Write only th
     const structured = JSON.parse(rawOutput);
 
     return NextResponse.json({
-      ...structured,
+  // Narrative fields from LLM
+      key_findings: structured.key_findings,
+      unbiased_check: structured.unbiased_check,
+      macro_context: structured.macro_context,
+      agent_logs: structured.agent_logs,
+
+      // Real computed data — never touches the LLM
+      ticker: quantData.ticker,
+      live_price: quantData.live_price,
+      sentiment_score: quantData.composite_sentiment_score,
+      indicators: quantData.metrics,
+      macro_telemetry: quantData.macro_telemetry,
+      ml_telemetry: quantData.ml_telemetry,
+
       received_query: query,
       resolved_ticker: assetTicker,
     });
