@@ -48,12 +48,80 @@ ATR_VOLATILITY_THRESHOLD = 0.03
 
 # --- Caches ---
 MACRO_CACHE: dict = {"data": None, "expiry": 0}
+OPTIONS_CACHE: dict = {"data": None, "expiry": 0}
 
+def get_options_put_call_ratio() -> dict:
+    current_time = time.time()
+    if OPTIONS_CACHE["data"] and current_time < OPTIONS_CACHE["expiry"]:
+        return OPTIONS_CACHE["data"]
+
+    fallback = {"put_call_ratio": 1.0, "options_regime": "NEUTRAL"}
+
+    try:
+        import requests
+        csv_url = "https://www.cboe.com/publish/scheduledtask/mktdata/datahouse/totalpc.csv"
+        res = requests.get(csv_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+
+        if res.status_code == 200:
+            lines = [l for l in res.text.strip().split("\n") if l.strip()]
+            # Skip header lines — find first line that starts with a date
+            data_lines = [l for l in lines if l[0].isdigit()]
+            if data_lines:
+                last = data_lines[-1].split(",")
+                ratio = float(last[1])
+                regime = (
+                    "BEARISH_HEDGING" if ratio > 1.0
+                    else "BULLISH_COMPLACENCY" if ratio < 0.7
+                    else "NEUTRAL"
+                )
+                result = {"put_call_ratio": round(ratio, 3), "options_regime": regime}
+                OPTIONS_CACHE["data"] = result
+                OPTIONS_CACHE["expiry"] = current_time + 1800
+                return result
+
+    except Exception as e:
+        print(f"[Options] Put/call fetch failed: {e}")
+
+    return fallback
 # --- FinBERT singleton ---
 _finbert = None
 _finbert_lock = threading.Lock()
 
+import torch
+import torch.nn as nn
 
+class LSTMClassifier(nn.Module):
+    def __init__(self, input_size=4, hidden_size=64, num_layers=2, num_classes=5):
+        super().__init__()
+        self.lstm = nn.LSTM(
+            input_size, hidden_size, num_layers,
+            batch_first=True, dropout=0.2
+        )
+        self.fc = nn.Linear(hidden_size, num_classes)
+
+    def forward(self, x):
+        out, _ = self.lstm(x)
+        return self.fc(out[:, -1, :])
+
+LSTM_SEQUENCE_LENGTH = 20
+LSTM_PATTERN_LABELS = {
+    0: "BEARISH_BREAKDOWN",
+    1: "BEARISH_CONSOLIDATION",
+    2: "NEUTRAL_CONTINUATION",
+    3: "BULLISH_CONSOLIDATION",
+    4: "BULLISH_BREAKOUT"
+}
+
+try:
+    lstm_model = LSTMClassifier()
+    lstm_model.load_state_dict(torch.load("lstm_model.pth", map_location="cpu"))
+    lstm_model.eval()
+    lstm_scaler = joblib.load("lstm_scaler.pkl")
+    print("[LSTM] Model loaded successfully.")
+except Exception as e:
+    print(f"[LSTM] Model not found — run train_lstm.py first. {e}")
+    lstm_model = None
+    lstm_scaler = None
 # =============================================================================
 # REQUEST SCHEMA
 # =============================================================================
@@ -152,7 +220,7 @@ def compute_finbert_score(news_text: str) -> float:
 
 def get_macro_regime_telemetry() -> dict:
     """
-    Fetches US 10Y Treasury Yield and VIX.
+    Fetches US 10Y Treasury Yield, VIX, and DXY (Dollar Index).
     Cached for 15 minutes to reduce external API pressure.
     """
     current_time = time.time()
@@ -162,13 +230,16 @@ def get_macro_regime_telemetry() -> dict:
     fallback = {
         "us_10y_yield": 4.25,
         "vix_close": 18.5,
+        "dxy": 104.0,
         "liquidity_regime": "RESTRICTIVE_LIQUIDITY",
-        "volatility_regime": "RISK_ON"
+        "volatility_regime": "RISK_ON",
+        "dxy_regime": "STRONG_DOLLAR"
     }
 
     try:
         tnx_data = yf.Ticker("^TNX").history(period="5d")
         vix_data = yf.Ticker("^VIX").history(period="5d")
+        dxy_data = yf.Ticker("DX-Y.NYB").history(period="5d")
 
         if (
             tnx_data.empty or vix_data.empty
@@ -180,17 +251,26 @@ def get_macro_regime_telemetry() -> dict:
         current_yield = float(tnx_data["Close"].iloc[-1])
         current_vix = float(vix_data["Close"].iloc[-1])
 
+        # DXY is optional — degrade gracefully if unavailable
+        current_dxy = 104.0
+        if not dxy_data.empty and "Close" in dxy_data.columns:
+            dxy_val = dxy_data["Close"].iloc[-1]
+            if not pd.isna(dxy_val):
+                current_dxy = float(dxy_val)
+
         if pd.isna(current_yield) or pd.isna(current_vix):
             return fallback
 
         result = {
             "us_10y_yield": round(current_yield, 2),
             "vix_close": round(current_vix, 2),
+            "dxy": round(current_dxy, 2),
             "liquidity_regime": (
                 "RESTRICTIVE_LIQUIDITY" if current_yield > YIELD_THRESHOLD
                 else "EXPANSIVE_ACCOMMODATION"
             ),
-            "volatility_regime": "RISK_OFF" if current_vix > VIX_THRESHOLD else "RISK_ON"
+            "volatility_regime": "RISK_OFF" if current_vix > VIX_THRESHOLD else "RISK_ON",
+            "dxy_regime": "STRONG_DOLLAR" if current_dxy > 104 else "WEAK_DOLLAR"
         }
 
         MACRO_CACHE["data"] = result
@@ -199,7 +279,6 @@ def get_macro_regime_telemetry() -> dict:
 
     except Exception:
         return fallback
-
 
 # =============================================================================
 # SCORING ENGINE
@@ -210,14 +289,10 @@ def calculate_composite_score(
     macd_signal: str,
     bb_position: str,
     macro: dict,
-    finbert_score: float
+    finbert_score: float,
+    options_data: dict
 ) -> int:
-    """
-    Weighted scoring across RSI, MACD, Bollinger Bands, and FinBERT sentiment.
-    Adjusted symmetrically for macro liquidity and volatility regime.
-    Capped at 95 to prevent false certainty at extremes.
-    """
-    weights = {"rsi": 0.30, "macd": 0.30, "bb": 0.20, "finbert": 0.20}
+    weights = {"rsi": 0.20, "macd": 0.20, "bb": 0.15, "finbert": 0.20, "macro": 0.10, "options": 0.15}
 
     if rsi <= 30:
         rsi_score = 1.0
@@ -228,15 +303,27 @@ def calculate_composite_score(
 
     macd_score = 1.0 if macd_signal == "BULLISH" else (-1.0 if macd_signal == "BEARISH" else 0.0)
     bb_score = 1.0 if bb_position == "OVERSOLD" else (-1.0 if bb_position == "OVERBOUGHT" else 0.0)
-
-    # finbert_score is already in [-1, 1] — fits directly into the weight matrix
     finbert_clamped = max(min(float(finbert_score), 1.0), -1.0)
+
+    # DXY: strong dollar is bearish for commodities and emerging markets
+    dxy_regime = macro.get("dxy_regime", "NEUTRAL")
+    macro_score = -0.5 if dxy_regime == "STRONG_DOLLAR" else 0.5
+
+    # Options flow: high put/call = bearish hedging = contrarian buy signal
+    options_regime = options_data.get("options_regime", "NEUTRAL")
+    options_score = (
+        1.0 if options_regime == "BEARISH_HEDGING"
+        else -0.5 if options_regime == "BULLISH_COMPLACENCY"
+        else 0.0
+    )
 
     base = (
         rsi_score * weights["rsi"]
         + macd_score * weights["macd"]
         + bb_score * weights["bb"]
         + finbert_clamped * weights["finbert"]
+        + macro_score * weights["macro"]
+        + options_score * weights["options"]
     )
 
     score = ((base + 1) / 2) * 100
@@ -252,8 +339,6 @@ def calculate_composite_score(
         score *= 1.03
 
     return max(min(int(score), 95), 1)
-
-
 # =============================================================================
 # ANOMALY DETECTION
 # =============================================================================
@@ -287,6 +372,46 @@ def compute_anomaly_flag(df: pd.DataFrame) -> bool:
     except Exception as e:
         print(f"[IsolationForest] Inference failed: {e}")
         return False
+
+
+def compute_lstm_pattern(df: pd.DataFrame) -> str:
+    """
+    LSTM sequence classifier on last 20 candles of OHLCV data.
+    Returns one of 5 pattern labels based on trained sequence recognition.
+    Falls back to NEUTRAL_CONTINUATION if model not loaded.
+    """
+    if lstm_model is None or lstm_scaler is None:
+        return "NEUTRAL_CONTINUATION"
+
+    try:
+        df = df.copy()
+        df["ret"] = df["close"].pct_change()
+        df["hl_range"] = (df["high"] - df["low"]) / df["close"]
+        df["co_range"] = (df["close"] - df["open"]) / df["open"]
+        df["vol_ratio"] = df["volume"] / df["volume"].rolling(20).mean()
+
+        feature_cols = ["ret", "hl_range", "co_range", "vol_ratio"]
+        df = df[feature_cols].dropna()
+
+        if len(df) < LSTM_SEQUENCE_LENGTH:
+            return "NEUTRAL_CONTINUATION"
+
+        # Take last 20 candles
+        sequence = df[feature_cols].iloc[-LSTM_SEQUENCE_LENGTH:].values
+
+        # Scale using training scaler
+        scaled = lstm_scaler.transform(sequence)
+        tensor = torch.FloatTensor(scaled).unsqueeze(0)  # shape: (1, 20, 4)
+
+        with torch.no_grad():
+            output = lstm_model(tensor)
+            predicted_class = int(torch.argmax(output, dim=1).item())
+
+        return LSTM_PATTERN_LABELS.get(predicted_class, "NEUTRAL_CONTINUATION")
+
+    except Exception as e:
+        print(f"[LSTM] Inference failed: {e}")
+        return "NEUTRAL_CONTINUATION"
 
 def compute_feature_importance(
     rsi: float,
@@ -479,6 +604,7 @@ async def analyze_asset(body: AnalyzeRequest):
         )
         volume = compute_volume_signal(df)
         macro = get_macro_regime_telemetry()
+        options_data = get_options_put_call_ratio()
 
         # --- Compute LightGBM input features ---
         bb_upper = latest_row["bb_upper"]
@@ -510,7 +636,7 @@ async def analyze_asset(body: AnalyzeRequest):
         )
 
         score = calculate_composite_score(
-            rsi_val, macd_status, bollinger_zone, macro, finbert_score
+            rsi_val, macd_status, bollinger_zone, macro, finbert_score, options_data
         )
 
         return {
@@ -518,8 +644,12 @@ async def analyze_asset(body: AnalyzeRequest):
             "ticker": asset_ticker,
             "live_price": round(live_price, 2),
             "composite_sentiment_score": score,
-            "macro_telemetry": macro,
-            "execution_signals": {
+            "macro_telemetry": {
+                **macro,
+                "put_call_ratio": options_data["put_call_ratio"],
+                "options_regime": options_data["options_regime"]
+            },
+                "execution_signals": {
                 "rsi_value": round(rsi_val, 2),
                 "macd_confirmed_status": macd_status,
                 "bollinger_zone": bollinger_zone,
@@ -533,7 +663,7 @@ async def analyze_asset(body: AnalyzeRequest):
             },
             "ml_signals": {
                 "finbert_sentiment_score": finbert_score,
-                "lstm_sequence_pattern": "NEUTRAL_CONTINUATION",
+                "lstm_sequence_pattern": compute_lstm_pattern(df),
                 "feature_importance_ranking": feature_ranking,
                 "anomaly_flag": anomaly_flag
             }

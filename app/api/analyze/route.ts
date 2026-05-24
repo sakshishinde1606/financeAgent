@@ -29,6 +29,10 @@ interface QuantData {
   macro_telemetry: {
     us_10y_yield: number;
     vix_close: number;
+    dxy: number;
+    dxy_regime: string;
+    put_call_ratio: number;
+    options_regime: string;
     liquidity_regime: string;
     volatility_regime: string;
   };
@@ -195,9 +199,14 @@ async function fetchQuantData(assetTicker: string, newsContext: string): Promise
     ticker: assetTicker,
     live_price: 0,
     composite_sentiment_score: 50,
+    // Updated fallback — matches new interface exactly
     macro_telemetry: {
       us_10y_yield: 4.25,
       vix_close: 18.5,
+      dxy: 104.0,
+      dxy_regime: "STRONG_DOLLAR",
+      put_call_ratio: 1.0,
+      options_regime: "NEUTRAL",
       liquidity_regime: "UNKNOWN",
       volatility_regime: "UNKNOWN",
     },
@@ -346,7 +355,7 @@ Return this exact JSON structure. Copy numbers and flags verbatim. Write only th
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
-      model: "llama-3.3-70b-versatile",
+      model: "openai/gpt-oss-120b",
       temperature: 0.1,
       response_format: { type: "json_object" },
     });
