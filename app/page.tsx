@@ -6,12 +6,12 @@ import WatchlistPanel, { WatchlistBell } from "./WatchlistPanel";
 import {
   Search, Loader2, CheckCircle2, Circle,
   AlertTriangle, LayoutGrid, RefreshCw, X,
-  TrendingUp, TrendingDown, Minus, ArrowRight
+  TrendingUp, TrendingDown, Minus, ArrowRight, BarChart3
 } from "lucide-react";
 import { AreaChart, Area, ResponsiveContainer, YAxis } from "recharts";
 import { AnalysisResult } from "./types";
 import PortfolioView from "./PortfolioView";
-
+import SectorDashboard from "./SectorDashboard";
 // ─── Palette ────────────────────────────────
 const P = {
   green: "#3ecf8e",
@@ -272,13 +272,14 @@ async function fetchAnalysis(query: string): Promise<AnalysisResult> {
 
 // ─── Main ─────────────────────────────────────
 export default function Home() {
-  const [view, setView] = useState<"search"|"loading"|"dashboard"|"portfolio">("search");
+  const [view, setView] = useState<"search"|"loading"|"dashboard"|"portfolio"|"sector">("search");
   const [query, setQuery] = useState("");
   const [step, setStep] = useState(0);
   const [data, setData] = useState<AnalysisResult|null>(null);
   const [portfolio, setPortfolio] = useState<AnalysisResult[]>([]);
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [watchlistOpen, setWatchlistOpen] = useState(false);
+  
   const delay = (ms: number) => new Promise(r=>setTimeout(r,ms));
 
   const runAnalysis = async (q: string) => {
@@ -381,6 +382,20 @@ export default function Home() {
                 }}>{portfolio.length}</span>
               )}
             </button>
+            <button
+  onClick={() => setView(v => v === "sector" ? (data ? "dashboard" : "search") : "sector")}
+  style={{
+    display: "flex", alignItems: "center", gap: 7,
+    padding: "7px 14px", borderRadius: 10, cursor: "pointer",
+    fontFamily: "'Syne', sans-serif", fontWeight: 700, fontSize: 12,
+    background: view === "sector" ? "rgba(46,196,182,0.12)" : "rgba(255,255,255,0.04)",
+    border: `1px solid ${view === "sector" ? "rgba(46,196,182,0.3)" : "rgba(255,255,255,0.07)"}`,
+    color: view === "sector" ? P.teal : P.dim,
+    transition: "all 0.2s"
+  }}>
+  <BarChart3 style={{ width: 14, height: 14 }} />
+  Sectors
+</button>
             {(view==="dashboard"||view==="portfolio") && (
               <button onClick={reset} style={{
                 padding:"7px 14px",borderRadius:10,cursor:"pointer",
@@ -947,7 +962,12 @@ export default function Home() {
       <WatchlistPanel onClose={() => setWatchlistOpen(false)} />
     </motion.div>
   )}
+  {view === "sector" && (
+  <motion.div key="sector" initial={{ opacity: 0 }} animate={{ opacity: 1 }} style={{ width: "100%" }}>
+    <SectorDashboard />
+  </motion.div>
+)}
 </AnimatePresence>
     </main>
   );
-}
+} 
