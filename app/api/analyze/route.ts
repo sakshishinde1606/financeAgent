@@ -1,13 +1,19 @@
 import { NextResponse } from "next/server";
 import Groq from "groq-sdk";
 import { tavily } from "@tavily/core";
+import { evaluateAlerts } from "@/lib/db";
+console.log("ENV CHECK:", {
+  groq: process.env.GROQ_API_KEY ? "loaded" : "MISSING",
+  tavily: process.env.TAVILY_API_KEY ? "loaded" : "MISSING",
+});
+const groqApiKey = process.env.GROQ_API_KEY;
+const tavilyApiKey = process.env.TAVILY_API_KEY;
 
-const groqApiKey = 'YOUR_GROQ_KEY_REMOVED';
-const tavilyApiKey = 'YOUR_TAVILY_KEY_REMOVED';
+if (!groqApiKey) throw new Error("GROQ_API_KEY not set");
+if (!tavilyApiKey) throw new Error("TAVILY_API_KEY not set");
 const PYTHON_ENGINE_URL = process.env.PYTHON_ENGINE_URL ?? "http://127.0.0.1:8000";
 
-if (!groqApiKey) throw new Error("GROQ_API_KEY environment variable is not set.");
-if (!tavilyApiKey) throw new Error("TAVILY_API_KEY environment variable is not set.");
+
 
 const groq = new Groq({ apiKey: groqApiKey });
 const tvly = tavily({ apiKey: tavilyApiKey });
@@ -235,7 +241,7 @@ async function fetchQuantData(assetTicker: string, newsContext: string): Promise
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ticker: assetTicker, news: newsContext }),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(20000),
     });
 
     if (!response.ok) {
@@ -364,7 +370,30 @@ Return this exact JSON structure. Copy numbers and flags verbatim. Write only th
     if (!rawOutput) throw new Error("LLM returned empty content.");
 
     const structured = JSON.parse(rawOutput);
-
+    // Save score to history DB — fire and forget, never block the response
+    fetch(`${process.env.NEXT_PUBLIC_BASE_URL || "http://localhost:3000"}/api/history`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticker:      quantData.ticker,
+        score:       quantData.composite_sentiment_score,
+        live_price:  quantData.live_price,
+        rsi:         quantData.metrics.rsi,
+        macd_status: quantData.metrics.macd_status,
+        finbert:     quantData.ml_telemetry.finbert_sentiment_score,
+        anomaly:     quantData.ml_telemetry.anomaly_flag,
+      }),
+    }).catch(() => {}); // never throw
+    // Evaluate watchlist alerts — runs synchronously since it's local DB, very fast
+try {
+  evaluateAlerts({
+    ticker:      quantData.ticker,
+    score:       quantData.composite_sentiment_score,
+    rsi:         quantData.metrics.rsi,
+    macd_status: quantData.metrics.macd_status,
+    anomaly:     quantData.ml_telemetry.anomaly_flag,
+  });
+} catch {}
     return NextResponse.json({
   // Narrative fields from LLM
       key_findings: structured.key_findings,

@@ -1,66 +1,238 @@
 "use client";
-
-import React, { useState, useCallback } from "react";
+import { MiniScoreChart } from "./ScoreChart";
+import React, { useState, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
+import WatchlistPanel, { WatchlistBell } from "./WatchlistPanel";
 import {
   Search, Loader2, CheckCircle2, Circle,
-  TrendingUp, TrendingDown, AlertTriangle, ArrowUpRight,
-  ShieldAlert, Cpu, Activity, Zap, BarChart3, Globe,
-  Eye, Brain, Waves, LayoutGrid, List
+  AlertTriangle, LayoutGrid, RefreshCw, X,
+  TrendingUp, TrendingDown, Minus, ArrowRight
 } from "lucide-react";
-import { ResponsiveContainer, RadialBarChart, RadialBar } from "recharts";
+import { AreaChart, Area, ResponsiveContainer, YAxis } from "recharts";
 import { AnalysisResult } from "./types";
 import PortfolioView from "./PortfolioView";
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-const scoreColor = (s: number) =>
-  s >= 60 ? "#34d399" : s <= 40 ? "#f43f5e" : "#f59e0b";
+// ─── Palette ────────────────────────────────
+const P = {
+  green: "#3ecf8e",
+  red:   "#f0524f",
+  amber: "#f0a050",
+  blue:  "#5b8dee",
+  teal:  "#2ec4b6",
+  text:  "#dde1ec",
+  dim:   "#8b92a8",
+  faint: "#454c61",
+};
 
-const macdColor = (s: string) =>
-  s === "BULLISH" ? "#34d399" : s === "BEARISH" ? "#f43f5e" : "#94a3b8";
+// ─── Score helpers ───────────────────────────
+const scoreColor  = (s: number) => s >= 62 ? P.green : s <= 38 ? P.red : P.amber;
+const getSentiment = (s: number) => s >= 62 ? "Bullish" : s <= 38 ? "Bearish" : "Neutral";
+const getRisk      = (s: number) => s < 38 ? "High" : s < 62 ? "Medium" : "Low";
+const macdColor   = (v: string) => v === "BULLISH" ? P.green : v === "BEARISH" ? P.red : P.faint;
+const rsiColor    = (v: number) => v >= 70 ? P.red : v <= 30 ? P.green : P.dim;
+const bbColor     = (v: string) => v === "OVERSOLD" ? P.green : v === "OVERBOUGHT" ? P.red : P.faint;
+const volColor    = (v: string) => v === "HIGH_VOLATILITY" ? P.red : P.green;
+const convColor   = (v: string) => v === "HIGH_CONVICTION" ? P.green : P.faint;
+const finColor    = (v: number) => v > 0.15 ? P.green : v < -0.15 ? P.red : P.amber;
 
-const rsiColor = (r: number) =>
-  r >= 70 ? "#f43f5e" : r <= 30 ? "#34d399" : "#94a3b8";
-
-const bbColor = (z: string) =>
-  z === "OVERSOLD" ? "#34d399" : z === "OVERBOUGHT" ? "#f43f5e" : "#94a3b8";
-
-const getSentimentLabel = (s: number) =>
-  s >= 65 ? "BULLISH" : s <= 35 ? "BEARISH" : "NEUTRAL";
-
-const getRiskLevel = (s: number) =>
-  s < 35 ? "HIGH" : s < 60 ? "MEDIUM" : "LOW";
-
-// ---------------------------------------------------------------------------
-// Sub-components
-// ---------------------------------------------------------------------------
-function MetricPill({ label, value, color = "#94a3b8" }: {
-  label: string; value: string; color?: string;
-}) {
+// ─── Score ring ──────────────────────────────
+function ScoreRing({ score }: { score: number }) {
+  const r = 52, sz = 120, circ = 2 * Math.PI * r;
+  const color = scoreColor(score);
   return (
-    <div className="flex items-center justify-between py-1.5 border-b border-slate-800/50 last:border-0">
-      <span className="text-[11px] font-mono text-slate-500 uppercase tracking-wider">{label}</span>
-      <span className="text-[11px] font-bold font-mono" style={{ color }}>{value}</span>
+    <svg width={sz} height={sz} viewBox={`0 0 ${sz} ${sz}`}>
+      <circle cx={sz/2} cy={sz/2} r={r} fill="none" stroke="rgba(255,255,255,0.05)" strokeWidth="7"/>
+      <motion.circle cx={sz/2} cy={sz/2} r={r} fill="none"
+        stroke={color} strokeWidth="7" strokeLinecap="round"
+        strokeDasharray={circ}
+        initial={{ strokeDashoffset: circ }}
+        animate={{ strokeDashoffset: circ - (score/100)*circ }}
+        transition={{ duration: 1.4, ease: [0.22,1,0.36,1] }}
+        transform={`rotate(-90 ${sz/2} ${sz/2})`}
+        style={{ filter: `drop-shadow(0 0 8px ${color}55)` }}
+      />
+      <text x={sz/2} y={sz/2-4} textAnchor="middle"
+        fontSize="26" fontWeight="800" fill={color}
+        fontFamily="'Syne', sans-serif" letterSpacing="-1">
+        {score}
+      </text>
+      <text x={sz/2} y={sz/2+14} textAnchor="middle"
+        fontSize="11" fill="rgba(255,255,255,0.22)"
+        fontFamily="'IBM Plex Mono', monospace">
+        out of 100
+      </text>
+    </svg>
+  );
+}
+
+// ─── Sparkline ───────────────────────────────
+function Spark({ score }: { score: number }) {
+  const color = scoreColor(score);
+  const data = Array.from({length: 12}, (_, i) => ({
+    v: Math.max(5, Math.min(95, score + Math.sin(i*0.9)*10 + (Math.random()-0.5)*8))
+  }));
+  data[data.length-1].v = score;
+  return (
+    <div style={{height: 40, width: "100%"}}>
+      <ResponsiveContainer width="100%" height="100%">
+        <AreaChart data={data} margin={{top:2,bottom:2,left:0,right:0}}>
+          <defs>
+            <linearGradient id={`g${score}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={color} stopOpacity={0.25}/>
+              <stop offset="100%" stopColor={color} stopOpacity={0}/>
+            </linearGradient>
+          </defs>
+          <YAxis domain={["dataMin-8","dataMax+8"]} hide/>
+          <Area type="monotone" dataKey="v" stroke={color} strokeWidth={2}
+            fill={`url(#g${score})`} dot={false}/>
+        </AreaChart>
+      </ResponsiveContainer>
     </div>
   );
 }
 
-function SectionHeader({ icon: Icon, label, accent = "#38bdf8" }: {
-  icon: React.ElementType; label: string; accent?: string;
+// ─── Stat block — big number with label ──────
+function Stat({ label, value, sub, color = P.text }: {
+  label: string; value: string; sub?: string; color?: string
 }) {
   return (
-    <div className="flex items-center gap-2 mb-3">
-      <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: accent }} />
-      <span className="text-[10px] font-black uppercase tracking-[0.15em] text-slate-500">{label}</span>
+    <div style={{display:"flex",flexDirection:"column",gap:2}}>
+      <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:P.faint,letterSpacing:"0.06em",textTransform:"uppercase"}}>
+        {label}
+      </span>
+      <span style={{fontFamily:"'Syne',sans-serif",fontSize:22,fontWeight:800,color,lineHeight:1,letterSpacing:"-0.02em"}}>
+        {value}
+      </span>
+      {sub && <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:10,color:P.faint}}>{sub}</span>}
     </div>
   );
 }
 
-// ---------------------------------------------------------------------------
-// API call — shared between single and portfolio mode
-// ---------------------------------------------------------------------------
+// ─── Row — key / value in a list ─────────────
+function Row({ label, value, color = P.dim }: { label: string; value: string; color?: string }) {
+  return (
+    <div style={{
+      display:"flex", alignItems:"center", justifyContent:"space-between",
+      padding:"10px 0", borderBottom:"1px solid rgba(255,255,255,0.05)"
+    }}>
+      <span style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:13,color:P.dim}}>{label}</span>
+      <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:13,fontWeight:500,color}}>{value}</span>
+    </div>
+  );
+}
+
+// ─── Panel shell ─────────────────────────────
+function Panel({ children, style = {} }: { children: React.ReactNode; style?: React.CSSProperties }) {
+  return (
+    <div className="card-lift" style={{
+      background: "rgba(255,255,255,0.026)",
+      border: "1px solid rgba(255,255,255,0.07)",
+      borderRadius: 18, padding: "20px 22px",
+      ...style
+    }}>
+      {children}
+    </div>
+  );
+}
+
+// ─── Section title ────────────────────────────
+function STitle({ children, color = P.faint }: { children: React.ReactNode; color?: string }) {
+  return (
+    <p style={{
+      fontFamily:"'IBM Plex Mono',monospace",
+      fontSize:10, fontWeight:500, letterSpacing:"0.14em",
+      textTransform:"uppercase", color, marginBottom:14
+    }}>
+      {children}
+    </p>
+  );
+}
+
+// ─── Sentiment badge ─────────────────────────
+function Badge({ label, value, color }: { label: string; value: string; color: string }) {
+  return (
+    <div style={{
+      display:"flex",flexDirection:"column",gap:3,
+      padding:"10px 16px", borderRadius:12,
+      background:`${color}0d`, border:`1px solid ${color}25`
+    }}>
+      <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:9,color:P.faint,letterSpacing:"0.12em",textTransform:"uppercase"}}>
+        {label}
+      </span>
+      <span style={{fontFamily:"'Syne',sans-serif",fontSize:14,fontWeight:700,color}}>{value}</span>
+    </div>
+  );
+}
+
+// ─── Agent card ───────────────────────────────
+function Agent({ num, name, text, color }: { num: string; name: string; text: string; color: string }) {
+  return (
+    <motion.div initial={{opacity:0,y:8}} animate={{opacity:1,y:0}} transition={{delay:Number(num)*0.08}}
+      style={{
+        padding:"16px 18px", borderRadius:14,
+        background:`${color}07`, border:`1px solid ${color}1a`
+      }}>
+      <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:8}}>
+        <div style={{width:6,height:6,borderRadius:"50%",background:color,boxShadow:`0 0 7px ${color}aa`,flexShrink:0}}/>
+        <span style={{fontFamily:"'Syne',sans-serif",fontSize:13,fontWeight:700,color}}>
+          {name}
+        </span>
+        <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:10,color:P.faint,marginLeft:"auto"}}>
+          {num}
+        </span>
+      </div>
+      <p style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:13,lineHeight:1.65,color:P.dim}}>
+        {text}
+      </p>
+    </motion.div>
+  );
+}
+
+// ─── Finding card ─────────────────────────────
+function Finding({ n, text }: { n: number; text: string }) {
+  return (
+    <motion.div initial={{opacity:0,x:8}} animate={{opacity:1,x:0}} transition={{delay:n*0.1}}
+      style={{
+        display:"flex",gap:14,padding:"14px 16px",borderRadius:12,
+        background:"rgba(240,160,80,0.05)",border:"1px solid rgba(240,160,80,0.12)"
+      }}>
+      <span style={{
+        fontFamily:"'Syne',sans-serif",fontSize:18,fontWeight:800,
+        color:`${P.amber}50`,lineHeight:1,paddingTop:2,minWidth:24
+      }}>
+        {n}
+      </span>
+      <p style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:14,lineHeight:1.65,color:P.dim}}>
+        {text}
+      </p>
+    </motion.div>
+  );
+}
+
+// ─── Ticker tape ─────────────────────────────
+const TAPE = [
+  {t:"SPY",v:"+0.43%",up:true},{t:"BTC",v:"+1.2%",up:true},{t:"GLD",v:"-0.3%",up:false},
+  {t:"NVDA",v:"+2.1%",up:true},{t:"TSLA",v:"-0.8%",up:false},{t:"VIX",v:"16.4",up:null},
+  {t:"DXY",v:"99.3",up:null},{t:"TNX",v:"4.56%",up:null},{t:"AAPL",v:"+0.6%",up:true},
+];
+
+function TickerTape() {
+  const items = [...TAPE,...TAPE,...TAPE];
+  return (
+    <div className="ticker-wrap" style={{background:"rgba(255,255,255,0.015)",borderBottom:"1px solid rgba(255,255,255,0.05)",padding:"7px 0"}}>
+      <div className="ticker-inner" style={{gap:0}}>
+        {items.map((d,i)=>(
+          <span key={i} style={{display:"inline-flex",alignItems:"center",gap:6,padding:"0 28px",fontFamily:"'IBM Plex Mono',monospace",fontSize:11}}>
+            <span style={{color:"rgba(255,255,255,0.3)"}}>{d.t}</span>
+            <span style={{color: d.up===null ? P.faint : d.up ? P.green : P.red}}>{d.v}</span>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ─── API fetch ────────────────────────────────
 async function fetchAnalysis(query: string): Promise<AnalysisResult> {
   const res = await fetch("/api/analyze", {
     method: "POST",
@@ -70,7 +242,6 @@ async function fetchAnalysis(query: string): Promise<AnalysisResult> {
   if (!res.ok) throw new Error(`Backend error ${res.status}`);
   const raw = await res.json();
   if (raw.error) throw new Error(raw.details || raw.error);
-
   return {
     ticker: raw.ticker || raw.resolved_ticker || "N/A",
     live_price: raw.live_price ?? 0,
@@ -82,248 +253,253 @@ async function fetchAnalysis(query: string): Promise<AnalysisResult> {
     resolved_ticker: raw.resolved_ticker || "",
     received_query: raw.received_query || query,
     macro_telemetry: raw.macro_telemetry || {
-      us_10y_yield: 0, vix_close: 0, dxy: 0,
-      dxy_regime: "UNKNOWN", put_call_ratio: 1,
-      options_regime: "NEUTRAL", liquidity_regime: "UNKNOWN",
-      volatility_regime: "UNKNOWN"
+      us_10y_yield:0,vix_close:0,dxy:0,dxy_regime:"UNKNOWN",
+      put_call_ratio:1,options_regime:"NEUTRAL",
+      liquidity_regime:"UNKNOWN",volatility_regime:"UNKNOWN"
     },
     indicators: raw.indicators || {
-      rsi: 50, macd_status: "NEUTRAL", bollinger_zone: "NEUTRAL",
-      average_true_range: 0, volatility_profile: "UNKNOWN",
-      volume_conviction: "UNKNOWN"
+      rsi:50,macd_status:"NEUTRAL",bollinger_zone:"NEUTRAL",
+      average_true_range:0,volatility_profile:"UNKNOWN",volume_conviction:"UNKNOWN"
     },
     ml_telemetry: raw.ml_telemetry || {
-      lstm_sequence_pattern: "UNKNOWN",
-      feature_importance_ranking: [],
-      finbert_sentiment_score: 0,
-      anomaly_flag: false
+      lstm_sequence_pattern:"UNKNOWN",
+      feature_importance_ranking:[],
+      finbert_sentiment_score:0,
+      anomaly_flag:false
     },
   };
 }
 
-// ---------------------------------------------------------------------------
-// Main
-// ---------------------------------------------------------------------------
+// ─── Main ─────────────────────────────────────
 export default function Home() {
-  const [view, setView] = useState<"search" | "loading" | "dashboard" | "portfolio">("search");
+  const [view, setView] = useState<"search"|"loading"|"dashboard"|"portfolio">("search");
   const [query, setQuery] = useState("");
-  const [loadingStep, setLoadingStep] = useState(0);
-  const [singleData, setSingleData] = useState<AnalysisResult | null>(null);
-
-  // Portfolio state
+  const [step, setStep] = useState(0);
+  const [data, setData] = useState<AnalysisResult|null>(null);
   const [portfolio, setPortfolio] = useState<AnalysisResult[]>([]);
-  const [loadingTickers, setLoadingTickers] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState<Set<string>>(new Set());
+  const [watchlistOpen, setWatchlistOpen] = useState(false);
+  const delay = (ms: number) => new Promise(r=>setTimeout(r,ms));
 
-  const samples = ["TSLA", "Gold inflation hedge", "NVDA AI rally", "Bitcoin halving"];
-
-  const delay = (ms: number) => new Promise(r => setTimeout(r, ms));
-
-  // Single query analysis
-  const startAnalysis = async (q: string) => {
+  const runAnalysis = async (q: string) => {
     if (!q.trim()) return;
-    setQuery(q);
-    setView("loading");
-    setLoadingStep(0);
-
-    const apiPromise = fetchAnalysis(q);
-
+    setQuery(q); setView("loading"); setStep(0);
+    const p = fetchAnalysis(q);
     try {
-      await delay(900); setLoadingStep(1);
-      await delay(900); setLoadingStep(2);
-      const [result] = await Promise.all([apiPromise, delay(600)]);
-      setSingleData(result);
-      setView("dashboard");
-    } catch (err: any) {
-      alert(err.message || "Could not reach backend.");
-      setView("search");
-    }
+      await delay(850); setStep(1);
+      await delay(900); setStep(2);
+      const [r] = await Promise.all([p, delay(500)]);
+      setData(r); setView("dashboard");
+    } catch(e:any) { alert(e.message); setView("search"); }
   };
 
-  // Add to portfolio
   const addToPortfolio = useCallback(async (q: string) => {
-    const tempKey = q.toUpperCase();
-    setLoadingTickers(prev => new Set(prev).add(tempKey));
-
+    const k = q.toUpperCase();
+    setBusy(b=>new Set(b).add(k));
     try {
-      const result = await fetchAnalysis(q);
-      setPortfolio(prev => {
-        // Deduplicate by ticker
-        const filtered = prev.filter(r => r.ticker !== result.ticker);
-        return [...filtered, result];
-      });
-    } catch (err: any) {
-      alert(`Failed to fetch ${q}: ${err.message}`);
-    } finally {
-      setLoadingTickers(prev => {
-        const next = new Set(prev);
-        next.delete(tempKey);
-        return next;
-      });
-    }
-  }, []);
+      const r = await fetchAnalysis(q);
+      setPortfolio(p=>[...p.filter(x=>x.ticker!==r.ticker),r]);
+    } catch(e:any) { alert(`Failed: ${e.message}`); }
+    finally { setBusy(b=>{const n=new Set(b);n.delete(k);return n;}); }
+  },[]);
 
-  // Refresh a portfolio ticker
-  const refreshPortfolioTicker = useCallback(async (ticker: string) => {
-    setLoadingTickers(prev => new Set(prev).add(ticker));
+  const refreshTicker = useCallback(async (ticker: string) => {
+    setBusy(b=>new Set(b).add(ticker));
     try {
-      const result = await fetchAnalysis(ticker);
-      setPortfolio(prev => prev.map(r => r.ticker === ticker ? result : r));
-    } catch {
-      // silent fail
-    } finally {
-      setLoadingTickers(prev => {
-        const next = new Set(prev);
-        next.delete(ticker);
-        return next;
-      });
-    }
-  }, []);
+      const r = await fetchAnalysis(ticker);
+      setPortfolio(p=>p.map(x=>x.ticker===ticker?r:x));
+    } catch{}
+    finally { setBusy(b=>{const n=new Set(b);n.delete(ticker);return n;}); }
+  },[]);
 
-  // Remove from portfolio
-  const removeFromPortfolio = useCallback((ticker: string) => {
-    setPortfolio(prev => prev.filter(r => r.ticker !== ticker));
-  }, []);
+  const removeTicker = useCallback((t:string)=>{
+    setPortfolio(p=>p.filter(x=>x.ticker!==t));
+  },[]);
 
-  // Move current single result to portfolio
-  const moveToPortfolio = () => {
-    if (singleData) {
-      setPortfolio(prev => {
-        const filtered = prev.filter(r => r.ticker !== singleData.ticker);
-        return [...filtered, singleData];
-      });
-    }
+  const pushToPortfolio = () => {
+    if (data) setPortfolio(p=>[...p.filter(x=>x.ticker!==data.ticker),data]);
     setView("portfolio");
   };
 
-  const reset = () => {
-    setView("search");
-    setQuery("");
-    setSingleData(null);
-  };
+  const reset = () => { setView("search"); setQuery(""); setData(null); };
+
+  const samples = ["TSLA","Gold","Nvidia","Bitcoin","Silver"];
 
   return (
-    <main
-      className="min-h-screen text-slate-100 flex flex-col font-sans"
-      style={{ background: "linear-gradient(135deg, #020817 0%, #0a0f1e 50%, #020817 100%)" }}
-    >
-      {/* Grid overlay */}
-      <div
-        className="fixed inset-0 pointer-events-none opacity-[0.025]"
-        style={{
-          backgroundImage: "linear-gradient(#38bdf8 1px, transparent 1px), linear-gradient(90deg, #38bdf8 1px, transparent 1px)",
-          backgroundSize: "40px 40px"
-        }}
-      />
+    <main style={{minHeight:"100vh",display:"flex",flexDirection:"column"}}>
 
-      {/* HEADER */}
-      <header className="border-b border-slate-800/40 bg-slate-950/60 backdrop-blur-xl px-6 py-3.5 flex justify-between items-center sticky top-0 z-50">
-        <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded-lg bg-sky-500/10 border border-sky-500/30 flex items-center justify-center">
-            <Cpu className="w-4 h-4 text-sky-400" />
+      {/* Ambient blobs */}
+      <div style={{position:"fixed",inset:0,pointerEvents:"none",overflow:"hidden",zIndex:0}}>
+        <div style={{position:"absolute",top:"-10%",left:"-5%",width:700,height:700,borderRadius:"50%",
+          background:"radial-gradient(circle,rgba(91,141,238,0.055) 0%,transparent 65%)",filter:"blur(50px)"}}/>
+        <div style={{position:"absolute",bottom:"-15%",right:"-8%",width:600,height:600,borderRadius:"50%",
+          background:"radial-gradient(circle,rgba(46,196,182,0.04) 0%,transparent 65%)",filter:"blur(50px)"}}/>
+      </div>
+
+      {/* Header */}
+      <header style={{
+        position:"sticky",top:0,zIndex:50,
+        borderBottom:"1px solid rgba(255,255,255,0.05)",
+        background:"rgba(13,15,20,0.88)",backdropFilter:"blur(18px)"
+      }}>
+        <TickerTape/>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"14px 28px"}}>
+          {/* Logo */}
+          <div style={{display:"flex",alignItems:"center",gap:12}}>
+            <div className="live-dot"/>
+            <span style={{fontFamily:"'Syne',sans-serif",fontWeight:800,fontSize:17,letterSpacing:"-0.02em",color:P.text}}>
+              AlphaQuant
+            </span>
+            <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:10,color:P.faint,
+              background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.07)",
+              padding:"2px 7px",borderRadius:5}}>
+              v3
+            </span>
           </div>
-          <span className="font-black text-sm tracking-[0.2em] uppercase bg-gradient-to-r from-sky-400 via-blue-400 to-violet-400 bg-clip-text text-transparent">
-            AlphaQuant
-          </span>
-          <span className="text-[10px] font-mono text-slate-600 border border-slate-800 rounded px-1.5 py-0.5 ml-1">v3.0</span>
-        </div>
 
-        <div className="flex items-center gap-2">
-          {/* Portfolio toggle */}
-          <button
-            onClick={() => setView(view === "portfolio" ? (singleData ? "dashboard" : "search") : "portfolio")}
-            className={`flex items-center gap-1.5 text-[11px] font-bold px-3 py-1.5 rounded-lg border transition-all font-mono ${
-              view === "portfolio"
-                ? "bg-sky-500/10 border-sky-500/30 text-sky-400"
-                : "bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-300 hover:border-slate-700"
-            }`}
-          >
-            <LayoutGrid className="w-3 h-3" />
-            PORTFOLIO
-            {portfolio.length > 0 && (
-              <span className="w-4 h-4 rounded-full bg-sky-500/20 text-sky-400 text-[9px] flex items-center justify-center">
-                {portfolio.length}
-              </span>
-            )}
-          </button>
-
-          {(view === "dashboard" || view === "portfolio") && (
-            <button
-              onClick={reset}
-              className="text-[11px] font-semibold px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 transition-all text-slate-400 hover:text-slate-200 font-mono"
-            >
-              ← NEW
+          {/* Nav */}
+          <div style={{display:"flex",gap:8}}>
+            <WatchlistBell onClick={() => setWatchlistOpen(v => !v)} />
+            <button onClick={()=>setView(v=>v==="portfolio"?(data?"dashboard":"search"):"portfolio")}
+              style={{
+                display:"flex",alignItems:"center",gap:7,
+                padding:"7px 14px",borderRadius:10,cursor:"pointer",
+                fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:12,
+                background: view==="portfolio" ? "rgba(91,141,238,0.12)" : "rgba(255,255,255,0.04)",
+                border: `1px solid ${view==="portfolio" ? "rgba(91,141,238,0.3)" : "rgba(255,255,255,0.07)"}`,
+                color: view==="portfolio" ? P.blue : P.dim,
+                transition:"all 0.2s"
+              }}>
+              <LayoutGrid style={{width:14,height:14}}/>
+              Portfolio
+              {portfolio.length>0 && (
+                <span style={{
+                  width:18,height:18,borderRadius:"50%",
+                  background:P.blue,color:"#fff",
+                  fontSize:9,fontWeight:800,fontFamily:"'IBM Plex Mono',monospace",
+                  display:"flex",alignItems:"center",justifyContent:"center"
+                }}>{portfolio.length}</span>
+              )}
             </button>
-          )}
+            {(view==="dashboard"||view==="portfolio") && (
+              <button onClick={reset} style={{
+                padding:"7px 14px",borderRadius:10,cursor:"pointer",
+                fontFamily:"'Syne',sans-serif",fontWeight:600,fontSize:12,
+                background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.07)",
+                color:P.faint,transition:"all 0.2s"
+              }}>
+                ← New
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* VIEWS */}
-      <div className="flex-1 flex flex-col items-center justify-center p-4 md:p-8 w-full max-w-7xl mx-auto">
+      {/* Content */}
+      <div style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",
+        justifyContent:"center",padding:"32px 24px",position:"relative",zIndex:1}}>
         <AnimatePresence mode="wait">
 
           {/* ── SEARCH ── */}
-          {view === "search" && (
-            <motion.div
-              key="search"
-              initial={{ opacity: 0, y: 24 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -16 }}
-              className="w-full max-w-xl text-center space-y-10 py-16"
-            >
-              <div className="space-y-4">
-                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-sky-500/20 bg-sky-500/5 text-sky-400 text-[11px] font-mono uppercase tracking-widest mb-2">
-                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
-                  Live ML Pipeline Active
-                </div>
-                <h1 className="text-4xl md:text-5xl font-black tracking-tight leading-[1.05]">
-                  <span className="text-white">Financial</span>
-                  <br />
-                  <span className="bg-gradient-to-r from-sky-400 to-violet-400 bg-clip-text text-transparent">
-                    Intelligence Engine
-                  </span>
-                </h1>
-                <p className="text-slate-400 text-sm max-w-sm mx-auto leading-relaxed">
-                  FinBERT · LSTM · LightGBM · Isolation Forest
-                  <br />
-                  Real indicators. No hallucinated scores.
-                </p>
+          {view==="search" && (
+            <motion.div key="search"
+              initial={{opacity:0,y:20}} animate={{opacity:1,y:0}} exit={{opacity:0,y:-12}}
+              style={{width:"100%",maxWidth:580,textAlign:"center"}}>
+
+              <div className="fade-up" style={{marginBottom:12}}>
+                <span style={{
+                  display:"inline-flex",alignItems:"center",gap:8,
+                  padding:"6px 14px",borderRadius:20,
+                  background:"rgba(62,207,142,0.08)",border:"1px solid rgba(62,207,142,0.18)",
+                  fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:P.green,letterSpacing:"0.08em"
+                }}>
+                  <span className="live-dot" style={{width:6,height:6}}/>
+                  ML Pipeline Active
+                </span>
               </div>
 
-              <form
-                onSubmit={e => { e.preventDefault(); startAnalysis(query); }}
-                className="relative flex items-center bg-slate-900/80 border border-slate-700/60 focus-within:border-sky-500/50 rounded-xl p-2 shadow-2xl shadow-sky-950/50 transition-all"
-              >
-                <Search className="w-4 h-4 text-slate-500 ml-3 shrink-0" />
-                <input
-                  type="text"
-                  placeholder="Ask anything — ticker, question, theme..."
-                  value={query}
-                  onChange={e => setQuery(e.target.value)}
-                  className="w-full bg-transparent border-0 outline-none px-3 py-2.5 text-slate-200 placeholder-slate-600 text-sm"
-                />
-                <button type="submit" className="bg-sky-500 hover:bg-sky-400 active:scale-95 text-slate-950 font-black px-5 py-2.5 rounded-lg text-xs tracking-wider uppercase transition-all">
-                  Run
-                </button>
+              <h1 className="fade-up delay-1" style={{
+                fontFamily:"'Syne',sans-serif",fontWeight:800,
+                fontSize:"clamp(2.4rem,5vw,3.6rem)",
+                lineHeight:1.06,letterSpacing:"-0.03em",
+                color:P.text,marginBottom:16
+              }}>
+                What's really
+                <br/>
+                <span style={{color:P.faint}}>happening with</span>
+                <br/>
+                <span style={{
+                  background:`linear-gradient(120deg,${P.blue},${P.teal})`,
+                  WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent"
+                }}>
+                  your money?
+                </span>
+              </h1>
+
+              <p className="fade-up delay-2" style={{
+                fontFamily:"'Instrument Sans',sans-serif",fontSize:15,
+                color:P.faint,lineHeight:1.7,maxWidth:430,margin:"0 auto 32px"
+              }}>
+                Ask about any stock, commodity, or crypto. Our analysis engine reads the news,
+                studies price patterns, and flags unusual activity — then explains what it means.
+              </p>
+
+              <form className="fade-up delay-3" onSubmit={e=>{e.preventDefault();runAnalysis(query);}}>
+                <div style={{
+                  display:"flex",alignItems:"center",gap:0,
+                  background:"rgba(255,255,255,0.04)",
+                  border:"1px solid rgba(255,255,255,0.09)",
+                  borderRadius:16,padding:"6px 6px 6px 18px",
+                  transition:"border-color 0.2s",marginBottom:16
+                }}
+                  onFocus={e=>(e.currentTarget.style.borderColor="rgba(91,141,238,0.35)")}
+                  onBlur={e=>(e.currentTarget.style.borderColor="rgba(255,255,255,0.09)")}>
+                  <Search style={{width:16,height:16,color:P.faint,flexShrink:0,marginRight:10}}/>
+                  <input
+                    type="text" placeholder="e.g. Is silver safe to buy right now?"
+                    value={query} onChange={e=>setQuery(e.target.value)}
+                    style={{
+                      flex:1,background:"none",border:"none",outline:"none",
+                      fontFamily:"'Instrument Sans',sans-serif",fontSize:15,
+                      color:P.text,caretColor:P.blue
+                    }}
+                  />
+                  <button type="submit" style={{
+                    background:`linear-gradient(130deg,${P.blue},${P.teal})`,
+                    border:"none",borderRadius:11,padding:"10px 22px",
+                    fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:13,
+                    color:"#fff",cursor:"pointer",flexShrink:0,
+                    boxShadow:"0 4px 20px rgba(91,141,238,0.3)"
+                  }}>
+                    Analyze →
+                  </button>
+                </div>
               </form>
 
-              <div className="flex flex-wrap justify-center gap-2">
-                {samples.map(s => (
-                  <button
-                    key={s}
-                    onClick={() => startAnalysis(s)}
-                    className="text-[11px] px-3 py-1.5 bg-slate-900/60 border border-slate-800 rounded-full text-slate-500 hover:text-sky-400 hover:border-sky-500/30 transition-all font-mono"
-                  >
+              <div style={{display:"flex",flexWrap:"wrap",justifyContent:"center",gap:8}}>
+                <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:P.faint,
+                  alignSelf:"center",marginRight:4}}>Try:</span>
+                {samples.map(s=>(
+                  <button key={s} onClick={()=>runAnalysis(s)} style={{
+                    fontFamily:"'Instrument Sans',sans-serif",fontSize:13,fontWeight:500,
+                    padding:"6px 14px",borderRadius:20,cursor:"pointer",
+                    background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.08)",
+                    color:P.dim,transition:"all 0.18s"
+                  }}
+                  onMouseEnter={e=>{(e.target as any).style.color=P.blue;(e.target as any).style.borderColor="rgba(91,141,238,0.3)"}}
+                  onMouseLeave={e=>{(e.target as any).style.color=P.dim;(e.target as any).style.borderColor="rgba(255,255,255,0.08)"}}>
                     {s}
                   </button>
                 ))}
               </div>
 
-              {/* Quick portfolio start */}
-              {portfolio.length > 0 && (
-                <button
-                  onClick={() => setView("portfolio")}
-                  className="text-sm text-sky-400 font-mono underline underline-offset-4 opacity-70 hover:opacity-100 transition-all"
-                >
+              {portfolio.length>0 && (
+                <button onClick={()=>setView("portfolio")} style={{
+                  marginTop:28,display:"inline-block",
+                  fontFamily:"'IBM Plex Mono',monospace",fontSize:11,
+                  color:P.blue,opacity:0.65,cursor:"pointer",
+                  background:"none",border:"none",textDecoration:"underline",textUnderlineOffset:4
+                }}>
                   Resume portfolio ({portfolio.length} assets) →
                 </button>
               )}
@@ -331,265 +507,405 @@ export default function Home() {
           )}
 
           {/* ── LOADING ── */}
-          {view === "loading" && (
-            <motion.div
-              key="loading"
-              initial={{ opacity: 0, scale: 0.97 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0 }}
-              className="w-full max-w-md bg-slate-900/70 border border-slate-800 rounded-2xl p-7 backdrop-blur-xl space-y-5"
-            >
-              <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-                <div>
-                  <p className="text-[10px] font-mono text-sky-400 uppercase tracking-[0.2em]">Pipeline Active</p>
-                  <p className="text-sm font-bold text-slate-200 mt-0.5">Processing "{query}"</p>
+          {view==="loading" && (
+            <motion.div key="loading"
+              initial={{opacity:0,scale:0.97}} animate={{opacity:1,scale:1}} exit={{opacity:0}}
+              style={{width:"100%",maxWidth:440}}>
+              <Panel>
+                <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",
+                  marginBottom:22,paddingBottom:18,borderBottom:"1px solid rgba(255,255,255,0.06)"}}>
+                  <div>
+                    <p style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:10,color:P.blue,
+                      letterSpacing:"0.14em",marginBottom:5}}>ANALYZING</p>
+                    <p style={{fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:16,color:P.text}}>
+                      "{query}"
+                    </p>
+                  </div>
+                  <Loader2 className="spin" style={{width:20,height:20,color:P.blue}}/>
                 </div>
-                <Loader2 className="w-5 h-5 text-sky-500 animate-spin" />
-              </div>
-              {[
-                { step: 0, icon: "🌐", text: "Resolving ticker + fetching live news stream..." },
-                { step: 1, icon: "🧠", text: "RSI · MACD · Bollinger · ATR · FinBERT · LSTM · IsoForest · LightGBM..." },
-                { step: 2, icon: "📐", text: "Synthesizing narrative from pre-computed data payload..." },
-              ].map(({ step, icon, text }) => (
-                <div key={step} className={`flex items-start gap-3 transition-opacity duration-500 ${loadingStep >= step ? "opacity-100" : "opacity-20"}`}>
-                  {loadingStep > step ? <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                    : loadingStep === step ? <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0 mt-0.5" />
-                    : <Circle className="w-4 h-4 text-slate-700 shrink-0 mt-0.5" />}
-                  <p className={`text-xs font-mono leading-relaxed ${loadingStep >= step ? "text-slate-300" : "text-slate-600"}`}>
-                    {icon} {text}
-                  </p>
-                </div>
-              ))}
+
+                {[
+                  {s:0, label:"Identifying asset and fetching news headlines"},
+                  {s:1, label:"Running indicators, news sentiment, and anomaly detection"},
+                  {s:2, label:"Composing the analysis report"},
+                ].map(({s,label})=>(
+                  <div key={s} style={{display:"flex",alignItems:"flex-start",gap:12,marginBottom:14,
+                    opacity:step>=s?1:0.2,transition:"opacity 0.4s"}}>
+                    {step>s
+                      ? <CheckCircle2 style={{width:16,height:16,color:P.green,flexShrink:0,marginTop:1}}/>
+                      : step===s
+                        ? <Loader2 className="spin" style={{width:16,height:16,color:P.blue,flexShrink:0,marginTop:1}}/>
+                        : <Circle style={{width:16,height:16,color:"rgba(255,255,255,0.08)",flexShrink:0,marginTop:1}}/>}
+                    <span style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:14,
+                      color:step>=s?P.dim:"rgba(255,255,255,0.15)",lineHeight:1.5}}>
+                      {label}
+                    </span>
+                  </div>
+                ))}
+              </Panel>
             </motion.div>
           )}
 
-          {/* ── SINGLE DASHBOARD ── */}
-          {view === "dashboard" && singleData && (
-            <motion.div
-              key="dashboard"
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              className="w-full space-y-4"
-            >
-              {/* Top bar */}
-              <div className="flex flex-wrap items-center gap-3 bg-slate-900/60 border border-slate-800 rounded-xl px-5 py-3.5 backdrop-blur">
-                <div className="flex items-baseline gap-2 mr-2">
-                  <span className="text-2xl font-black text-white">{singleData.ticker}</span>
-                  <span className="text-lg font-bold text-slate-300">${singleData.live_price.toFixed(2)}</span>
-                </div>
-                <div className="h-5 w-px bg-slate-800" />
-                {[
-                  { label: "Sentiment", value: getSentimentLabel(singleData.sentiment_score), color: scoreColor(singleData.sentiment_score) },
-                  { label: "Risk", value: `${getRiskLevel(singleData.sentiment_score)} RISK`, color: getRiskLevel(singleData.sentiment_score) === "HIGH" ? "#f43f5e" : getRiskLevel(singleData.sentiment_score) === "MEDIUM" ? "#f59e0b" : "#34d399" },
-                  { label: "Regime", value: singleData.macro_telemetry.liquidity_regime.replace("_", " "), color: singleData.macro_telemetry.liquidity_regime === "RESTRICTIVE_LIQUIDITY" ? "#f59e0b" : "#34d399" },
-                  { label: "Vol", value: singleData.macro_telemetry.volatility_regime.replace("_", " "), color: singleData.macro_telemetry.volatility_regime === "RISK_OFF" ? "#f43f5e" : "#34d399" },
-                  ...(singleData.ml_telemetry.anomaly_flag ? [{ label: "Anomaly", value: "⚠ FLAGGED", color: "#f43f5e" }] : []),
-                ].map(({ label, value, color }) => (
-                  <span key={label} className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-950 border border-slate-800 text-[11px] font-mono">
-                    <span className="text-slate-500">{label}:</span>
-                    <span className="font-bold" style={{ color }}>{value}</span>
-                  </span>
-                ))}
+          {/* ── DASHBOARD ── */}
+          {view==="dashboard" && data && (()=>{
+            const d = data;
+            const score = d.sentiment_score;
+            const sc = scoreColor(score);
+            const sentiment = getSentiment(score);
+            const risk = getRisk(score);
+            const riskC = risk==="High" ? P.red : risk==="Medium" ? P.amber : P.green;
+            const mac = d.macro_telemetry;
+            const ind = d.indicators;
+            const ml = d.ml_telemetry;
 
-                {/* Add to portfolio button */}
-                <button
-                  onClick={moveToPortfolio}
-                  className="ml-auto flex items-center gap-1.5 px-3 py-1.5 bg-sky-500/10 border border-sky-500/30 text-sky-400 rounded-lg text-[11px] font-bold font-mono hover:bg-sky-500/20 transition-all"
-                >
-                  <LayoutGrid className="w-3 h-3" />
-                  Add to Portfolio
-                </button>
-              </div>
+            // News sentiment label (plain language, no jargon)
+            const newsLabel = ml.finbert_sentiment_score > 0.25 ? "Very Positive"
+              : ml.finbert_sentiment_score > 0.1 ? "Slightly Positive"
+              : ml.finbert_sentiment_score < -0.25 ? "Very Negative"
+              : ml.finbert_sentiment_score < -0.1 ? "Slightly Negative"
+              : "Neutral";
 
-              {/* Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {/* Col 1 */}
-                <div className="space-y-4">
-                  <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 backdrop-blur">
-                    <SectionHeader icon={Activity} label="Composite Score" />
-                    <div className="h-36 relative flex items-center justify-center">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <RadialBarChart cx="50%" cy="65%" innerRadius="72%" outerRadius="100%" barSize={11}
-                          data={[{ value: singleData.sentiment_score, fill: scoreColor(singleData.sentiment_score) }]}
-                          startAngle={180} endAngle={0}>
-                          <RadialBar background={{ fill: "#1e293b" }} dataKey="value" cornerRadius={6} />
-                        </RadialBarChart>
-                      </ResponsiveContainer>
-                      <div className="absolute bottom-4 text-center">
-                        <span className="text-4xl font-black" style={{ color: scoreColor(singleData.sentiment_score) }}>
-                          {singleData.sentiment_score}
-                        </span>
-                        <span className="text-slate-600 text-xs block font-mono">/ 100</span>
-                      </div>
+            return (
+              <motion.div key="dashboard"
+                initial={{opacity:0,y:12}} animate={{opacity:1,y:0}}
+                style={{width:"100%"}}>
+
+                {/* Hero strip */}
+                <motion.div initial={{opacity:0,y:-8}} animate={{opacity:1,y:0}}
+                  style={{
+                    display:"flex",flexWrap:"wrap",alignItems:"center",gap:20,
+                    background:"rgba(255,255,255,0.025)",
+                    border:"1px solid rgba(255,255,255,0.07)",
+                    borderRadius:20,padding:"20px 24px",marginBottom:20
+                  }}>
+                  {/* Ticker + price */}
+                  <div>
+                    <div style={{fontFamily:"'Syne',sans-serif",fontWeight:900,fontSize:32,
+                      letterSpacing:"-0.03em",color:P.text,lineHeight:1}}>
+                      {d.ticker}
                     </div>
-                    <p className="text-[10px] text-slate-500 font-mono text-center mt-1">RSI · MACD · BB · FinBERT · DXY · Put/Call</p>
-                  </div>
-
-                  <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 backdrop-blur">
-                    <SectionHeader icon={BarChart3} label="Technical Indicators" />
-                    <div className="space-y-0.5">
-                      <MetricPill label="RSI (14)" value={singleData.indicators.rsi.toFixed(1)} color={rsiColor(singleData.indicators.rsi)} />
-                      <MetricPill label="MACD" value={singleData.indicators.macd_status} color={macdColor(singleData.indicators.macd_status)} />
-                      <MetricPill label="Bollinger" value={singleData.indicators.bollinger_zone} color={bbColor(singleData.indicators.bollinger_zone)} />
-                      <MetricPill label="ATR" value={singleData.indicators.average_true_range.toFixed(4)} />
-                      <MetricPill label="Volatility" value={singleData.indicators.volatility_profile.replace("_", " ")} color={singleData.indicators.volatility_profile === "HIGH_VOLATILITY" ? "#f43f5e" : "#34d399"} />
-                      <MetricPill label="Volume" value={singleData.indicators.volume_conviction.replace("_", " ")} color={singleData.indicators.volume_conviction === "HIGH_CONVICTION" ? "#34d399" : "#94a3b8"} />
+                    <div style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:18,
+                      color:P.dim,marginTop:2}}>
+                      ${d.live_price.toFixed(2)}
                     </div>
                   </div>
 
-                  <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 backdrop-blur">
-                    <SectionHeader icon={Globe} label="Macro Telemetry" accent="#a78bfa" />
-                    <div className="space-y-0.5">
-                      <MetricPill label="10Y Yield" value={`${singleData.macro_telemetry.us_10y_yield}%`} color={singleData.macro_telemetry.us_10y_yield > 4.2 ? "#f59e0b" : "#34d399"} />
-                      <MetricPill label="VIX" value={singleData.macro_telemetry.vix_close.toFixed(1)} color={singleData.macro_telemetry.vix_close > 20 ? "#f43f5e" : "#34d399"} />
-                      <MetricPill label="DXY" value={`${singleData.macro_telemetry.dxy.toFixed(1)} · ${singleData.macro_telemetry.dxy_regime.replace("_", " ")}`} color={singleData.macro_telemetry.dxy_regime === "STRONG_DOLLAR" ? "#f59e0b" : "#34d399"} />
-                      <MetricPill label="Put/Call" value={`${singleData.macro_telemetry.put_call_ratio.toFixed(2)} · ${singleData.macro_telemetry.options_regime.replace(/_/g, " ")}`} color={singleData.macro_telemetry.options_regime === "BEARISH_HEDGING" ? "#f43f5e" : "#34d399"} />
-                    </div>
-                  </div>
-                </div>
+                  <div style={{width:1,height:44,background:"rgba(255,255,255,0.07)"}}/>
 
-                {/* Col 2 */}
-                <div className="space-y-4">
-                  <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 backdrop-blur">
-                    <SectionHeader icon={Brain} label="ML Layer" accent="#f472b6" />
-                    <div className="space-y-0.5 mb-3">
-                      <MetricPill label="FinBERT" value={`${singleData.ml_telemetry.finbert_sentiment_score > 0 ? "+" : ""}${singleData.ml_telemetry.finbert_sentiment_score.toFixed(4)}`}
-                        color={singleData.ml_telemetry.finbert_sentiment_score > 0.15 ? "#34d399" : singleData.ml_telemetry.finbert_sentiment_score < -0.15 ? "#f43f5e" : "#f59e0b"} />
-                      <MetricPill label="LSTM" value={singleData.ml_telemetry.lstm_sequence_pattern.replace(/_/g, " ")}
-                        color={singleData.ml_telemetry.lstm_sequence_pattern.includes("BULLISH") ? "#34d399" : singleData.ml_telemetry.lstm_sequence_pattern.includes("BEARISH") ? "#f43f5e" : "#94a3b8"} />
-                      <MetricPill label="Anomaly" value={singleData.ml_telemetry.anomaly_flag ? "⚠ FLAGGED" : "NORMAL"}
-                        color={singleData.ml_telemetry.anomaly_flag ? "#f43f5e" : "#34d399"} />
-                    </div>
-                    {singleData.ml_telemetry.feature_importance_ranking.length > 0 && (
-                      <>
-                        <p className="text-[10px] font-mono text-slate-600 uppercase tracking-widest mb-2">Feature Ranking</p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {singleData.ml_telemetry.feature_importance_ranking.map((feat, i) => (
-                            <span key={feat} className="text-[10px] font-mono px-2 py-0.5 rounded border"
-                              style={{
-                                borderColor: i === 0 ? "#f472b6" : i === 1 ? "#a78bfa" : "#334155",
-                                color: i === 0 ? "#f472b6" : i === 1 ? "#a78bfa" : "#64748b",
-                                background: i === 0 ? "rgba(244,114,182,0.05)" : i === 1 ? "rgba(167,139,250,0.05)" : "transparent"
-                              }}>
-                              {i + 1}. {feat}
-                            </span>
-                          ))}
+                  {/* Badges */}
+                  <div style={{display:"flex",flexWrap:"wrap",gap:10}}>
+                    <Badge label="Outlook" value={sentiment} color={sc}/>
+                    <Badge label="Risk Level" value={risk} color={riskC}/>
+                    <Badge label="Market Regime" value={mac.liquidity_regime==="RESTRICTIVE_LIQUIDITY"?"Restrictive":"Accommodative"}
+                      color={mac.liquidity_regime==="RESTRICTIVE_LIQUIDITY"?P.amber:P.green}/>
+                    <Badge label="Market Mood" value={mac.volatility_regime==="RISK_OFF"?"Risk Off":"Risk On"}
+                      color={mac.volatility_regime==="RISK_OFF"?P.red:P.green}/>
+                    {ml.anomaly_flag && <Badge label="Alert" value="Unusual Activity" color={P.red}/>}
+                  </div>
+
+                  <button onClick={pushToPortfolio}
+                    style={{
+                      marginLeft:"auto",display:"flex",alignItems:"center",gap:8,
+                      padding:"9px 18px",borderRadius:12,cursor:"pointer",
+                      fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:13,
+                      background:"rgba(91,141,238,0.1)",border:"1px solid rgba(91,141,238,0.25)",
+                      color:P.blue,transition:"all 0.2s"
+                    }}>
+                    <LayoutGrid style={{width:14,height:14}}/>
+                    Add to Portfolio
+                  </button>
+                </motion.div>
+
+                {/* 3-col grid */}
+                <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(300px,1fr))",gap:16}}>
+
+                  {/* COL 1 — Score + Indicators + Macro */}
+                  <div style={{display:"flex",flexDirection:"column",gap:16}}>
+
+                    {/* Score */}
+                    <Panel>
+                      <STitle>Overall Score</STitle>
+                      <div style={{display:"flex",alignItems:"center",gap:20}}>
+                        <ScoreRing score={score}/>
+                        <div style={{flex:1}}>
+                          <Spark score={score}/>
+                          <p style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:10,
+                            color:P.faint,marginTop:6}}>
+                            Recent trend
+                          </p>
+                          <p style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:13,
+                            color:P.dim,marginTop:6,lineHeight:1.5}}>
+                            {score>=62?"More signals pointing up than down."
+                              :score<=38?"Most signals pointing to weakness."
+                              :"Mixed signals — no clear direction yet."}
+                          </p>
                         </div>
-                      </>
+                      </div>
+                      {/* Score history chart — expands on click */}
+                      <div style={{marginTop:14,paddingTop:14,borderTop:"1px solid rgba(255,255,255,0.05)"}}>
+                        <MiniScoreChart ticker={d.ticker} currentScore={score} />
+                      </div>
+                    </Panel>
+
+                    {/* Technicals — plain language labels */}
+                    <Panel>
+                      <STitle>Price Indicators</STitle>
+                      <Row label="Momentum (RSI)" value={
+                        ind.rsi>=70?"Overbought "+ind.rsi.toFixed(0)
+                        :ind.rsi<=30?"Oversold "+ind.rsi.toFixed(0)
+                        :"Neutral "+ind.rsi.toFixed(0)
+                      } color={rsiColor(ind.rsi)}/>
+                      <Row label="Trend Direction" value={
+                        ind.macd_status==="BULLISH"?"Trending Up"
+                        :ind.macd_status==="BEARISH"?"Trending Down"
+                        :"No Clear Trend"
+                      } color={macdColor(ind.macd_status)}/>
+                      <Row label="Price Bands" value={
+                        ind.bollinger_zone==="OVERBOUGHT"?"At Upper Band"
+                        :ind.bollinger_zone==="OVERSOLD"?"At Lower Band"
+                        :"Within Normal Range"
+                      } color={bbColor(ind.bollinger_zone)}/>
+                      <Row label="Daily Range" value={`±${ind.average_true_range.toFixed(2)}`}/>
+                      <Row label="Volatility" value={
+                        ind.volatility_profile==="HIGH_VOLATILITY"?"High — Use Caution"
+                        :"Low — Relatively Calm"
+                      } color={volColor(ind.volatility_profile)}/>
+                      <Row label="Trading Volume" value={
+                        ind.volume_conviction==="HIGH_CONVICTION"?"Above Average"
+                        :"Below Average"
+                      } color={convColor(ind.volume_conviction)}/>
+                    </Panel>
+
+                    {/* Macro */}
+                    <Panel>
+                      <STitle>Market Context</STitle>
+                      <Row label="US 10Y Bond Yield" value={`${mac.us_10y_yield}%`}
+                        color={mac.us_10y_yield>4.2?P.amber:P.green}/>
+                      <Row label="Fear Index (VIX)" value={`${mac.vix_close.toFixed(1)} — ${mac.vix_close>20?"Elevated Fear":"Calm"}`}
+                        color={mac.vix_close>20?P.red:P.green}/>
+                      <Row label="US Dollar Strength" value={`${mac.dxy.toFixed(1)} — ${mac.dxy_regime==="STRONG_DOLLAR"?"Strong":"Weak"}`}
+                        color={mac.dxy_regime==="STRONG_DOLLAR"?P.amber:P.green}/>
+                      <Row label="Options Sentiment" value={`${mac.put_call_ratio.toFixed(2)} — ${
+                        mac.options_regime==="BEARISH_HEDGING"?"Hedging Activity"
+                        :mac.options_regime==="BULLISH_COMPLACENCY"?"Complacency"
+                        :"Balanced"}`}
+                        color={mac.options_regime==="BEARISH_HEDGING"?P.red:P.green}/>
+                    </Panel>
+                  </div>
+
+                  {/* COL 2 — Signal summary + Agents */}
+                  <div style={{display:"flex",flexDirection:"column",gap:16}}>
+
+                    {/* Signal summary — plain language, no model names */}
+                    <Panel>
+                      <STitle>Signal Summary</STitle>
+                      <div style={{display:"flex",flexDirection:"column",gap:12}}>
+
+                        {/* News sentiment */}
+                        <div style={{padding:"14px 16px",borderRadius:12,
+                          background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.06)"}}>
+                          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+                            <span style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:13,color:P.dim}}>
+                              News Sentiment
+                            </span>
+                            <span style={{fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:13,
+                              color:finColor(ml.finbert_sentiment_score)}}>
+                              {newsLabel}
+                            </span>
+                          </div>
+                          {/* Visual bar */}
+                          <div style={{height:4,background:"rgba(255,255,255,0.05)",borderRadius:2,overflow:"hidden"}}>
+                            <motion.div initial={{width:0}}
+                              animate={{width:`${((ml.finbert_sentiment_score+1)/2)*100}%`}}
+                              transition={{duration:1}}
+                              style={{height:"100%",borderRadius:2,
+                                background:finColor(ml.finbert_sentiment_score)}}/>
+                          </div>
+                        </div>
+
+                        {/* Unusual activity */}
+                        <div style={{padding:"14px 16px",borderRadius:12,
+                          background: ml.anomaly_flag?"rgba(240,82,79,0.06)":"rgba(255,255,255,0.03)",
+                          border:`1px solid ${ml.anomaly_flag?"rgba(240,82,79,0.2)":"rgba(255,255,255,0.06)"}`}}>
+                          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                            <span style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:13,color:P.dim}}>
+                              Unusual Activity
+                            </span>
+                            <span style={{fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:13,
+                              color:ml.anomaly_flag?P.red:P.green}}>
+                              {ml.anomaly_flag?"Detected ⚠":"None Detected"}
+                            </span>
+                          </div>
+                          {ml.anomaly_flag && (
+                            <p style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:12,
+                              color:"rgba(240,82,79,0.65)",marginTop:6,lineHeight:1.5}}>
+                              Volume or price movement is outside the normal pattern. Proceed with extra caution.
+                            </p>
+                          )}
+                        </div>
+
+                        {/* What's driving it — feature importance in plain words */}
+                        {ml.feature_importance_ranking.length>0 && (
+                          <div style={{padding:"14px 16px",borderRadius:12,
+                            background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.06)"}}>
+                            <p style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:13,
+                              color:P.dim,marginBottom:10}}>
+                              What's driving the score most:
+                            </p>
+                            <div style={{display:"flex",flexDirection:"column",gap:7}}>
+                              {ml.feature_importance_ranking.slice(0,4).map((f,i)=>{
+                                const labels: Record<string,string> = {
+                                  RSI:"Price Momentum",MACD:"Trend Direction",
+                                  BOLLINGER:"Band Position",BB_WIDTH:"Volatility Width",
+                                  ATR:"Daily Range Size",VOLUME:"Trade Volume",
+                                  VOLATILITY:"Price Volatility",FINBERT_SENTIMENT:"News Sentiment",
+                                  VIX:"Market Fear"
+                                };
+                                const barW = [100,75,55,38][i];
+                                const barC = [P.blue,P.teal,"rgba(91,141,238,0.5)","rgba(46,196,182,0.4)"][i];
+                                return (
+                                  <div key={f} style={{display:"flex",alignItems:"center",gap:10}}>
+                                    <span style={{fontFamily:"'IBM Plex Mono',monospace",
+                                      fontSize:10,color:P.faint,width:14,textAlign:"right"}}>
+                                      {i+1}
+                                    </span>
+                                    <span style={{fontFamily:"'Instrument Sans',sans-serif",
+                                      fontSize:13,color:P.dim,width:130,flexShrink:0}}>
+                                      {labels[f]||f}
+                                    </span>
+                                    <div style={{flex:1,height:3,background:"rgba(255,255,255,0.04)",borderRadius:2,overflow:"hidden"}}>
+                                      <motion.div initial={{width:0}} animate={{width:`${barW}%`}}
+                                        transition={{duration:0.8,delay:i*0.1}}
+                                        style={{height:"100%",borderRadius:2,background:barC}}/>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </Panel>
+
+                    {/* Agent logs */}
+                    <div style={{display:"flex",flexDirection:"column",gap:12}}>
+                      <STitle>Analysis Team</STitle>
+                      <Agent num="01" name="News & Sentiment" text={d.agent_logs.sentiment} color={P.blue}/>
+                      <Agent num="02" name="Price & Trend" text={d.agent_logs.auditor} color={P.teal}/>
+                      <Agent num="03" name="Risk Assessment" text={d.agent_logs.risk} color={P.red}/>
+                    </div>
+                  </div>
+
+                  {/* COL 3 — Findings + Reality check + Macro narrative */}
+                  <div style={{display:"flex",flexDirection:"column",gap:16}}>
+
+                    <Panel>
+                      <STitle color={`${P.amber}90`}>Key Takeaways</STitle>
+                      <div style={{display:"flex",flexDirection:"column",gap:10}}>
+                        {d.key_findings.map((f,i)=>(
+                          <Finding key={i} n={i+1} text={f}/>
+                        ))}
+                      </div>
+                    </Panel>
+
+                    {d.unbiased_check && (
+                      <Panel style={{borderColor:"rgba(62,207,142,0.12)"}}>
+                        <STitle color={`${P.green}80`}>Reality Check</STitle>
+                        <p style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:14,
+                          lineHeight:1.7,color:P.dim}}>
+                          {d.unbiased_check}
+                        </p>
+                      </Panel>
+                    )}
+
+                    {d.macro_context && (
+                      <Panel>
+                        <STitle>Macro Picture</STitle>
+                        <p style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:14,
+                          lineHeight:1.7,color:P.dim}}>
+                          {d.macro_context}
+                        </p>
+                      </Panel>
+                    )}
+
+                    {ml.anomaly_flag && (
+                      <motion.div initial={{opacity:0,scale:0.97}} animate={{opacity:1,scale:1}}
+                        style={{
+                          padding:"16px 18px",borderRadius:16,
+                          background:"rgba(240,82,79,0.07)",border:"1px solid rgba(240,82,79,0.22)",
+                          display:"flex",gap:14
+                        }}>
+                        <AlertTriangle style={{width:18,height:18,color:P.red,flexShrink:0,marginTop:1}}/>
+                        <div>
+                          <p style={{fontFamily:"'Syne',sans-serif",fontWeight:700,
+                            fontSize:13,color:P.red,marginBottom:6}}>
+                            Unusual Activity Alert
+                          </p>
+                          <p style={{fontFamily:"'Instrument Sans',sans-serif",
+                            fontSize:13,lineHeight:1.65,color:"rgba(240,82,79,0.65)"}}>
+                            Today's price and volume movement falls outside the normal historical range.
+                            This doesn't mean sell — but do double-check your position sizing.
+                          </p>
+                        </div>
+                      </motion.div>
                     )}
                   </div>
-
-                  <div className="space-y-3">
-                    {[
-                      { id: "01", label: "Sentiment Analyst", log: singleData.agent_logs.sentiment, color: "#38bdf8", icon: Eye },
-                      { id: "02", label: "Revenue Auditor", log: singleData.agent_logs.auditor, color: "#a78bfa", icon: BarChart3 },
-                      { id: "03", label: "Risk Officer", log: singleData.agent_logs.risk, color: "#fb7185", icon: ShieldAlert },
-                    ].map(({ id, label, log, color, icon: Icon }) => (
-                      <div key={id} className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 backdrop-blur">
-                        <div className="flex items-center gap-2 mb-2">
-                          <Icon className="w-3 h-3 shrink-0" style={{ color }} />
-                          <span className="text-[10px] font-black font-mono uppercase tracking-widest" style={{ color }}>{id}. {label}</span>
-                        </div>
-                        <p className="text-[11px] text-slate-400 leading-relaxed">{log}</p>
-                      </div>
-                    ))}
-                  </div>
                 </div>
+              </motion.div>
+            );
+          })()}
 
-                {/* Col 3 */}
-                <div className="space-y-4">
-                  <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 backdrop-blur">
-                    <SectionHeader icon={Zap} label="Key Findings" accent="#fbbf24" />
-                    <div className="space-y-2.5">
-                      {singleData.key_findings.map((finding, i) => (
-                        <div key={i} className="flex items-start gap-2.5 bg-slate-950/60 border border-slate-800/60 rounded-lg p-3 hover:border-slate-700 transition-colors">
-                          <div className="w-5 h-5 rounded flex items-center justify-center shrink-0 mt-0.5 text-[10px] font-black font-mono"
-                            style={{ background: "rgba(251,191,36,0.08)", border: "1px solid rgba(251,191,36,0.2)", color: "#fbbf24" }}>
-                            {i + 1}
-                          </div>
-                          <p className="text-[11px] text-slate-300 leading-relaxed">{finding}</p>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  {singleData.unbiased_check && (
-                    <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 backdrop-blur">
-                      <SectionHeader icon={Waves} label="Unbiased Reality Check" accent="#34d399" />
-                      <p className="text-[11px] text-slate-300 leading-relaxed">{singleData.unbiased_check}</p>
-                    </div>
-                  )}
-
-                  {singleData.macro_context && (
-                    <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 backdrop-blur">
-                      <SectionHeader icon={TrendingUp} label="Macro Context" accent="#a78bfa" />
-                      <p className="text-[11px] text-slate-300 leading-relaxed">{singleData.macro_context}</p>
-                    </div>
-                  )}
-
-                  {singleData.ml_telemetry.anomaly_flag && (
-                    <motion.div initial={{ opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }}
-                      className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 flex items-start gap-3">
-                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                      <div>
-                        <p className="text-xs font-bold text-rose-400 mb-1">Isolation Forest Alert</p>
-                        <p className="text-[11px] text-rose-300/70 leading-relaxed">
-                          Unusual price/volume interaction detected. Current session falls outside normal statistical distribution. Exercise elevated caution.
-                        </p>
-                      </div>
-                    </motion.div>
-                  )}
-                </div>
-              </div>
-            </motion.div>
-          )}
-
-          {/* ── PORTFOLIO MODE ── */}
-          {view === "portfolio" && (
-            <motion.div key="portfolio" initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="w-full">
-              {portfolio.length === 0 ? (
-                <div className="text-center py-20 space-y-4">
-                  <LayoutGrid className="w-10 h-10 text-slate-700 mx-auto" />
-                  <p className="text-slate-500 font-mono text-sm">Portfolio is empty.</p>
-                  <p className="text-slate-600 font-mono text-xs">Add tickers below or run a single analysis and click "Add to Portfolio"</p>
-                  <div className="flex items-center justify-center gap-2 mt-4">
-                    <input
-                      type="text"
-                      placeholder="Enter ticker or query..."
-                      className="bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-slate-200 placeholder-slate-600 outline-none focus:border-sky-500/40 font-mono w-72 transition-all"
-                      onKeyDown={e => {
-                        if (e.key === "Enter") {
-                          addToPortfolio((e.target as HTMLInputElement).value);
-                          (e.target as HTMLInputElement).value = "";
-                        }
+          {/* ── PORTFOLIO ── */}
+          {view==="portfolio" && (
+            <motion.div key="portfolio" initial={{opacity:0}} animate={{opacity:1}} style={{width:"100%"}}>
+              {portfolio.length===0 ? (
+                <div style={{textAlign:"center",padding:"5rem 0"}}>
+                  <LayoutGrid style={{width:40,height:40,color:"rgba(255,255,255,0.07)",margin:"0 auto 16px"}}/>
+                  <p style={{fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:18,
+                    color:P.faint,marginBottom:8}}>
+                    Your portfolio is empty
+                  </p>
+                  <p style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:14,
+                    color:P.faint,marginBottom:28,opacity:0.7}}>
+                    Add tickers below, or run an analysis first
+                  </p>
+                  <div style={{display:"flex",alignItems:"center",justifyContent:"center",gap:10,marginBottom:16}}>
+                    <input type="text" placeholder="Ticker or question..."
+                      style={{
+                        background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.09)",
+                        borderRadius:12,padding:"10px 16px",
+                        fontFamily:"'Instrument Sans',sans-serif",fontSize:14,
+                        color:P.text,outline:"none",width:260
                       }}
+                      onKeyDown={e=>{if(e.key==="Enter"){addToPortfolio((e.target as HTMLInputElement).value);(e.target as HTMLInputElement).value="";}}}
                     />
-                    <button
-                      className="px-4 py-2.5 bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-xs rounded-xl uppercase tracking-wider transition-all"
-                      onClick={e => {
-                        const input = (e.currentTarget.previousElementSibling as HTMLInputElement);
-                        if (input.value.trim()) { addToPortfolio(input.value.trim()); input.value = ""; }
-                      }}
-                    >
+                    <button onClick={e=>{const i=e.currentTarget.previousElementSibling as HTMLInputElement;if(i.value.trim()){addToPortfolio(i.value.trim());i.value="";}}}
+                      style={{
+                        background:`linear-gradient(130deg,${P.blue},${P.teal})`,
+                        border:"none",borderRadius:12,padding:"10px 20px",
+                        fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:13,
+                        color:"#fff",cursor:"pointer"
+                      }}>
                       + Add
                     </button>
                   </div>
-                  {/* Quick add suggestions */}
-                  <div className="flex flex-wrap justify-center gap-2 mt-2">
-                    {["AAPL", "NVDA", "TSLA", "BTC-USD", "GC=F", "SPY"].map(s => (
-                      <button key={s} onClick={() => addToPortfolio(s)}
-                        className="text-[11px] px-3 py-1.5 bg-slate-900 border border-slate-800 rounded-full text-slate-500 hover:text-sky-400 hover:border-sky-500/30 transition-all font-mono">
-                        {s}
-                      </button>
+                  <div style={{display:"flex",flexWrap:"wrap",justifyContent:"center",gap:8}}>
+                    {["AAPL","NVDA","TSLA","BTC-USD","GC=F","SPY"].map(s=>(
+                      <button key={s} onClick={()=>addToPortfolio(s)} style={{
+                        fontFamily:"'Instrument Sans',sans-serif",fontSize:13,
+                        padding:"6px 14px",borderRadius:20,cursor:"pointer",
+                        background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.08)",
+                        color:P.dim
+                      }}>{s}</button>
                     ))}
                   </div>
                 </div>
               ) : (
                 <PortfolioView
                   results={portfolio}
-                  onRemove={removeFromPortfolio}
-                  onRefresh={refreshPortfolioTicker}
-                  loadingTickers={loadingTickers}
+                  onRemove={removeTicker}
+                  onRefresh={refreshTicker}
+                  loadingTickers={busy}
                   onAddTicker={addToPortfolio}
                 />
               )}
@@ -598,6 +914,40 @@ export default function Home() {
 
         </AnimatePresence>
       </div>
+
+
+      {/* Footer */}
+      <footer style={{
+        borderTop:"1px solid rgba(255,255,255,0.04)",
+        padding:"12px 28px",
+        display:"flex",alignItems:"center",justifyContent:"space-between"
+      }}>
+        <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:10,color:P.faint}}>
+          AlphaQuant · Not financial advice
+        </span>
+        <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:10,color:"rgba(255,255,255,0.1)"}}>
+          Live ML pipeline
+        </span>
+      </footer>
+      {/* Watchlist slide-in panel */}
+<AnimatePresence>
+  {watchlistOpen && (
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      style={{
+        position: "fixed", inset: 0, zIndex: 100,
+        background: "rgba(0,0,0,0.5)", backdropFilter: "blur(4px)",
+        display: "flex", justifyContent: "flex-end", alignItems: "flex-start",
+        padding: "80px 20px 20px"
+      }}
+      onClick={e => { if (e.target === e.currentTarget) setWatchlistOpen(false); }}
+    >
+      <WatchlistPanel onClose={() => setWatchlistOpen(false)} />
+    </motion.div>
+  )}
+</AnimatePresence>
     </main>
   );
 }
