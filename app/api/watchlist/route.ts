@@ -12,17 +12,17 @@ export async function GET(req: NextRequest) {
   const ticker = searchParams.get("ticker");
 
   if (action === "events") {
-    const unseen = getUnseenEvents();
+    const unseen = await getUnseenEvents();
     return NextResponse.json({ events: unseen, count: unseen.length });
   }
   if (action === "all_events") {
-    return NextResponse.json({ events: getAllEvents(50) });
+    return NextResponse.json({ events: await getAllEvents(50) });
   }
   if (action === "alerts" && ticker) {
-    return NextResponse.json({ alerts: getAlertsForTicker(ticker) });
+    return NextResponse.json({ alerts: await getAlertsForTicker(ticker) });
   }
 
-  const list = getWatchlist();
+  const list = await getWatchlist();
   return NextResponse.json({ watchlist: list });
 }
 
@@ -33,27 +33,27 @@ export async function POST(req: NextRequest) {
   switch (action) {
     case "add_ticker":
       if (!ticker) return NextResponse.json({ error: "ticker required" }, { status: 400 });
-      addToWatchlist(ticker);
+      await addToWatchlist(ticker);
       return NextResponse.json({ ok: true });
 
     case "remove_ticker":
       if (!ticker) return NextResponse.json({ error: "ticker required" }, { status: 400 });
-      removeFromWatchlist(ticker);
+      await removeFromWatchlist(ticker);
       return NextResponse.json({ ok: true });
 
     case "create_alert":
       if (!ticker || !alert_type) return NextResponse.json({ error: "ticker and alert_type required" }, { status: 400 });
-      createAlert(ticker, alert_type as AlertType, threshold);
+      await createAlert(ticker, alert_type as AlertType, threshold);
       return NextResponse.json({ ok: true });
 
     case "delete_alert":
       if (!body.id) return NextResponse.json({ error: "id required" }, { status: 400 });
-      deleteAlert(body.id);
+      await deleteAlert(body.id);
       return NextResponse.json({ ok: true });
 
     case "mark_seen":
       if (!ids?.length) return NextResponse.json({ error: "ids required" }, { status: 400 });
-      markEventsSeen(ids);
+      await markEventsSeen(ids);
       return NextResponse.json({ ok: true });
 
     default:

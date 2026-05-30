@@ -386,7 +386,7 @@ Return this exact JSON structure. Copy numbers and flags verbatim. Write only th
     }).catch(() => {}); // never throw
     // Evaluate watchlist alerts — runs synchronously since it's local DB, very fast
 try {
-  evaluateAlerts({
+  await evaluateAlerts({
     ticker:      quantData.ticker,
     score:       quantData.composite_sentiment_score,
     rsi:         quantData.metrics.rsi,

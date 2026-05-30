@@ -13,7 +13,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "ticker, score, live_price required" }, { status: 400 });
     }
 
-    insertScore({
+    await insertScore({
       ticker:      body.ticker,
       score:       Math.round(body.score),
       live_price:  body.live_price,
@@ -24,7 +24,7 @@ export async function POST(req: NextRequest) {
     });
 
     // Prune old records on write (cheap, infrequent)
-    pruneOld(90);
+    await pruneOld(90);
 
     return NextResponse.json({ ok: true });
   } catch (err: any) {
@@ -43,11 +43,11 @@ export async function GET(req: NextRequest) {
 
     if (!ticker) {
       // No ticker → return latest score for all tracked tickers
-      const all = getAllLatest();
+      const all = await getAllLatest();
       return NextResponse.json({ all });
     }
 
-    const records = getHistory(ticker, Math.min(days, 90));
+    const records = await getHistory(ticker, Math.min(days, 90));
 
     return NextResponse.json({
       ticker: ticker.toUpperCase(),
