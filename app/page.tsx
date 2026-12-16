@@ -264,6 +264,7 @@ async function fetchAnalysis(query: string): Promise<AnalysisResult> {
     ml_telemetry: raw.ml_telemetry || {
       feature_importance_ranking:[],
       lexicon_sentiment_score:0,
+      prob_up:null,
       anomaly_flag:false
     },
   };

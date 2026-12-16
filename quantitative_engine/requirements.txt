@@ -7,5 +7,6 @@ ta
 scikit-learn
 joblib
 lightgbm
+shap
 requests
 pydantic

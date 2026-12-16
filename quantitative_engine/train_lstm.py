@@ -4,6 +4,10 @@ import yfinance as yf
 from sklearn.preprocessing import MinMaxScaler
 import joblib
 import json
+from pathlib import Path
+
+MODELS_DIR = Path(__file__).resolve().parent / "models"
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Try torch first, fall back to guidance
 try:
@@ -152,7 +156,7 @@ for epoch in range(15):
 # ---------------------------------------------------------------------------
 # Save
 # ---------------------------------------------------------------------------
-torch.save(model.state_dict(), "lstm_model.pth")
-joblib.dump(scaler, "lstm_scaler.pkl")
-joblib.dump(PATTERN_LABELS, "lstm_labels.pkl")
-print("Saved lstm_model.pth, lstm_scaler.pkl, lstm_labels.pkl")
+torch.save(model.state_dict(), MODELS_DIR / "lstm_model.pth")
+joblib.dump(scaler, MODELS_DIR / "lstm_scaler.pkl")
+joblib.dump(PATTERN_LABELS, MODELS_DIR / "lstm_labels.pkl")
+print("Saved lstm_model.pth, lstm_scaler.pkl, lstm_labels.pkl in models/")

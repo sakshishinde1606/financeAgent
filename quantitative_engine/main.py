@@ -1,6 +1,10 @@
 import os
+import json
+from pathlib import Path
+
 import joblib
 import numpy as np
+import shap
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -63,6 +67,29 @@ ATR_VOLATILITY_THRESHOLD = 0.03
 MACRO_CACHE: dict = {"data": None, "expiry": 0}
 OPTIONS_CACHE: dict = {"data": None, "expiry": 0}
 
+# --- Model artifact paths (relative to this file, not the working directory) ---
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = BASE_DIR / "models"
+
+DEFAULT_FEATURE_COLS = [
+    "rsi",
+    "macd_diff",
+    "bb_position",
+    "bb_width",
+    "atr_pct",
+    "vol_10d",
+    "volume_ratio",
+]
+DEFAULT_ANOMALY_FEATURES = ["price_vol_10d", "volume_ratio"]
+
+
+def _load_json(path: Path) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception:
+        return {}
+
 def get_options_put_call_ratio() -> dict:
     current_time = time.time()
     if OPTIONS_CACHE["data"] and current_time < OPTIONS_CACHE["expiry"]:
@@ -100,23 +127,44 @@ def get_options_put_call_ratio() -> dict:
 # REQUEST SCHEMA
 # =============================================================================
 
-# Load LightGBM at startup
+# Load calibrated LightGBM model at startup
+lgbm_model = None
+lgbm_features: list[str] = []
+lgbm_training_date = None
 try:
-    lgbm_payload = joblib.load("lightgbm_importance.pkl")
-    lgbm_model = lgbm_payload["model"]
-    lgbm_features = lgbm_payload["features"]
-    print("[LightGBM] Model loaded successfully.")
+    lgbm_payload = joblib.load(MODELS_DIR / "lightgbm_model.pkl")
+    if isinstance(lgbm_payload, dict):
+        lgbm_model = lgbm_payload.get("model")
+        lgbm_features = lgbm_payload.get("features", DEFAULT_FEATURE_COLS)
+        lgbm_training_date = lgbm_payload.get("training_date")
+    else:
+        lgbm_model = lgbm_payload
+        lgbm_features = DEFAULT_FEATURE_COLS
+    print("[LightGBM] Calibrated model loaded successfully.")
 except Exception as e:
-    print(f"[LightGBM] Model not found — run train_lightgbm.py first. {e}")
-    lgbm_model = None
-    lgbm_features = []
-# Load at startup — if missing, anomaly detection degrades gracefully
+    print(f"[LightGBM] Model not found - run train_lightgbm.py first. {e}")
+
+lgbm_metrics = _load_json(MODELS_DIR / "lightgbm_metrics.json")
+if lgbm_training_date is None:
+    lgbm_training_date = lgbm_metrics.get("training_date")
+
+# Load Isolation Forest and its scaler; degrade gracefully if missing
+anomaly_detector = None
+anomaly_scaler = None
+anomaly_features: list[str] = DEFAULT_ANOMALY_FEATURES
 try:
-    anomaly_detector = joblib.load("isolation_forest_model.pkl")
+    anomaly_payload = joblib.load(MODELS_DIR / "isolation_forest_model.pkl")
+    if isinstance(anomaly_payload, dict):
+        anomaly_detector = anomaly_payload.get("model")
+        anomaly_scaler = anomaly_payload.get("scaler")
+        anomaly_features = anomaly_payload.get("features", DEFAULT_ANOMALY_FEATURES)
+    else:
+        anomaly_detector = anomaly_payload
     print("[IsolationForest] Model loaded successfully.")
 except Exception as e:
-    print(f"[IsolationForest] Model not found — run train_anomaly.py first. {e}")
-    anomaly_detector = None
+    print(f"[IsolationForest] Model not found - run train_anomaly.py first. {e}")
+
+anomaly_metrics = _load_json(MODELS_DIR / "isolation_forest_metrics.json")
 class AnalyzeRequest(BaseModel):
     ticker: str
     news: str = ""
@@ -287,7 +335,7 @@ def calculate_composite_score(
 def compute_anomaly_flag(df: pd.DataFrame) -> bool:
     """
     Real Isolation Forest anomaly detection.
-    Features match train_anomaly.py exactly — log return vol + volume ratio.
+    Features match train_anomaly.py exactly - standardized log return vol + volume ratio.
     Falls back to False if model not loaded or data insufficient.
     """
     if anomaly_detector is None:
@@ -301,18 +349,110 @@ def compute_anomaly_flag(df: pd.DataFrame) -> bool:
         df["volume_ratio"] = df["volume"] / df["volume_ma20"]
 
         latest = df.iloc[-1]
-        price_vol = float(latest["price_vol_10d"])
-        volume_ratio = float(latest["volume_ratio"])
-
-        if np.isnan(price_vol) or np.isnan(volume_ratio):
+        feature_values = {
+            "price_vol_10d": float(latest["price_vol_10d"]),
+            "volume_ratio": float(latest["volume_ratio"]),
+        }
+        vector = np.array(
+            [[feature_values.get(name, np.nan) for name in anomaly_features]],
+            dtype=float,
+        )
+        if np.isnan(vector).any():
             return False
-
-        prediction = anomaly_detector.predict([[price_vol, volume_ratio]])[0]
+        if anomaly_scaler is not None:
+            vector = anomaly_scaler.transform(vector)
+        prediction = anomaly_detector.predict(vector)[0]
         return bool(prediction == -1)
 
     except Exception as e:
         print(f"[IsolationForest] Inference failed: {e}")
         return False
+
+
+FEATURE_LABELS = {
+    "rsi": "RSI",
+    "macd_diff": "MACD",
+    "bb_position": "BOLLINGER",
+    "bb_width": "BB_WIDTH",
+    "atr_pct": "ATR",
+    "vol_10d": "VOLATILITY",
+    "volume_ratio": "VOLUME",
+}
+
+_shap_explainer = None
+_shap_tree_model = None
+
+
+def _extract_tree_model(model):
+    """Return the underlying tree estimator from a calibrated classifier."""
+    calibrated = getattr(model, "calibrated_classifiers_", None)
+    if calibrated:
+        first = calibrated[0]
+        estimator = getattr(first, "estimator", None)
+        if estimator is None:
+            estimator = getattr(first, "base_estimator", None)
+        if estimator is not None:
+            return estimator
+    return model
+
+
+def _get_shap_explainer():
+    global _shap_explainer, _shap_tree_model
+    if lgbm_model is None:
+        return None
+    tree_model = _extract_tree_model(lgbm_model)
+    if _shap_explainer is None or _shap_tree_model is not tree_model:
+        _shap_explainer = shap.TreeExplainer(tree_model)
+        _shap_tree_model = tree_model
+    return _shap_explainer
+
+
+def _build_feature_frame(
+    rsi: float,
+    macd_diff: float,
+    bb_position: float,
+    bb_width: float,
+    atr_pct: float,
+    vol_10d: float,
+    volume_ratio: float,
+) -> pd.DataFrame:
+    values = {
+        "rsi": rsi,
+        "macd_diff": macd_diff,
+        "bb_position": bb_position,
+        "bb_width": bb_width,
+        "atr_pct": atr_pct,
+        "vol_10d": vol_10d,
+        "volume_ratio": volume_ratio,
+    }
+    features = lgbm_features or DEFAULT_FEATURE_COLS
+    return pd.DataFrame(
+        [[float(values.get(name, 0.0)) for name in features]],
+        columns=features,
+    )
+
+
+def compute_prob_up(
+    rsi: float,
+    macd_diff: float,
+    bb_position: float,
+    bb_width: float,
+    atr_pct: float,
+    vol_10d: float,
+    volume_ratio: float,
+):
+    """Calibrated probability that the close is higher in HORIZON_DAYS days."""
+    if lgbm_model is None:
+        return None
+    try:
+        frame = _build_feature_frame(
+            rsi, macd_diff, bb_position, bb_width, atr_pct, vol_10d, volume_ratio
+        )
+        probability = float(lgbm_model.predict_proba(frame)[0][1])
+        return round(probability, 4)
+    except Exception as e:
+        print(f"[LightGBM] Probability inference failed: {e}")
+        return None
 
 
 def compute_feature_importance(
@@ -325,23 +465,11 @@ def compute_feature_importance(
     volume_ratio: float,
 ) -> list[str]:
     """
-    LightGBM-based feature importance.
-    Returns features ranked by their trained importance weights
-    multiplied by how active each signal currently is.
-    Falls back to rule-based ranking if model not loaded.
+    Rank features by absolute SHAP value for the current row.
+    SHAP values are computed from the tree estimator inside the calibrated model.
+    Falls back to a rule-based ranking if the model is unavailable.
     """
-    FEATURE_LABELS = {
-        "rsi": "RSI",
-        "macd_diff": "MACD",
-        "bb_position": "BOLLINGER",
-        "bb_width": "BB_WIDTH",
-        "atr_pct": "ATR",
-        "vol_10d": "VOLATILITY",
-        "volume_ratio": "VOLUME"
-    }
-
     if lgbm_model is None:
-        # Rule-based fallback
         scores = {
             "RSI": abs(rsi - 50) / 20.0,
             "MACD": min(abs(macd_diff), 1.0),
@@ -352,38 +480,43 @@ def compute_feature_importance(
         return [k for k, _ in sorted(scores.items(), key=lambda x: x[1], reverse=True)]
 
     try:
-        # Current signal values in exact training order
-        current_values = np.array([[
-            rsi,
-            macd_diff,
-            bb_position,
-            bb_width,
-            atr_pct,
-            vol_10d,
-            volume_ratio
-        ]])
+        frame = _build_feature_frame(
+            rsi, macd_diff, bb_position, bb_width, atr_pct, vol_10d, volume_ratio
+        )
+        explainer = _get_shap_explainer()
+        raw_shap = explainer.shap_values(frame)
 
-        # Trained importance weights (static, from training)
-        trained_weights = lgbm_model.feature_importances_
+        if isinstance(raw_shap, list):
+            shap_values = np.asarray(raw_shap[-1])
+        else:
+            shap_values = np.asarray(raw_shap)
 
-        # Normalize current values to [0, 1] range for each feature
-        # This measures how "active" or extreme each signal is right now
-        normalized = np.abs(current_values[0]) / (np.abs(current_values[0]).sum() + 1e-9)
+        if shap_values.ndim == 3:
+            if shap_values.shape[0] == 1:
+                shap_values = shap_values[0]
+                if shap_values.shape[-1] > 1:
+                    shap_values = shap_values[:, -1]
+            elif shap_values.shape[-1] > 1:
+                shap_values = shap_values[:, :, -1]
 
-        # Final rank = trained weight × current signal activity
-        # This means a strong trained predictor that's also currently extreme ranks highest
-        combined_scores = trained_weights * normalized
+        if shap_values.ndim == 2:
+            shap_row = shap_values[0]
+        else:
+            shap_row = shap_values.reshape(-1)
+
+        feature_names = list(frame.columns)
+        if len(shap_row) != len(feature_names):
+            shap_row = shap_row[: len(feature_names)]
 
         ranked = sorted(
-            zip(lgbm_features, combined_scores),
-            key=lambda x: x[1],
-            reverse=True
+            zip(feature_names, np.abs(shap_row)),
+            key=lambda item: item[1],
+            reverse=True,
         )
-
         return [FEATURE_LABELS.get(feat, feat.upper()) for feat, _ in ranked]
 
     except Exception as e:
-        print(f"[LightGBM] Importance inference failed: {e}")
+        print(f"[LightGBM] SHAP inference failed: {e}")
         return ["RSI", "MACD", "ATR", "VOLUME", "BOLLINGER"]
 
 # =============================================================================
@@ -466,6 +599,28 @@ async def root():
     }
 
 
+@app.get("/api/v1/model-info")
+async def model_info():
+    universe = lgbm_metrics.get("universe") or []
+    features = lgbm_features or lgbm_metrics.get("features") or []
+    return {
+        "training_date": lgbm_training_date,
+        "universe": universe,
+        "cv_metrics": lgbm_metrics.get("cv", {}),
+        "features": features,
+        "target": lgbm_metrics.get("target"),
+        "prediction_horizon_days": lgbm_metrics.get("prediction_horizon_days"),
+        "calibration": lgbm_metrics.get("calibration"),
+        "model_loaded": lgbm_model is not None,
+        "anomaly": {
+            "training_date": anomaly_metrics.get("training_date"),
+            "contamination": anomaly_metrics.get("contamination"),
+            "flag_rate": anomaly_metrics.get("flag_rate"),
+            "features": anomaly_metrics.get("features", anomaly_features),
+        },
+    }
+
+
 @app.post("/api/v1/analyze")
 async def analyze_asset(body: AnalyzeRequest):
     try:
@@ -536,6 +691,10 @@ async def analyze_asset(body: AnalyzeRequest):
             rsi_val, macd_diff, bb_position, bb_width,
             atr_pct, vol_10d, volume_ratio
         )
+        prob_up = compute_prob_up(
+            rsi_val, macd_diff, bb_position, bb_width,
+            atr_pct, vol_10d, volume_ratio
+        )
 
         score = calculate_composite_score(
             rsi_val, macd_status, bollinger_zone, macro, lexicon_score, options_data
@@ -565,6 +724,7 @@ async def analyze_asset(body: AnalyzeRequest):
             },
             "ml_signals": {
                 "lexicon_sentiment_score": lexicon_score,
+                "prob_up": prob_up,
                 "feature_importance_ranking": feature_ranking,
                 "anomaly_flag": anomaly_flag
             }

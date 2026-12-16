@@ -26,6 +26,7 @@ const tvly = tavily({ apiKey: tavilyApiKey });
 interface MLTelemetry {
   feature_importance_ranking: string[];
   lexicon_sentiment_score: number;
+  prob_up: number | null;
   anomaly_flag: boolean;
 }
 
@@ -235,6 +236,7 @@ async function fetchQuantData(assetTicker: string, newsContext: string): Promise
     ml_telemetry: {
       feature_importance_ranking: ["RSI", "VOLUME", "ATR"],
       lexicon_sentiment_score: 0.0,
+      prob_up: null,
       anomaly_flag: false,
     },
   };
@@ -273,6 +275,7 @@ async function fetchQuantData(assetTicker: string, newsContext: string): Promise
       ml_telemetry: {
         feature_importance_ranking: raw.ml_signals?.feature_importance_ranking ?? fallback.ml_telemetry.feature_importance_ranking,
         lexicon_sentiment_score: raw.ml_signals?.lexicon_sentiment_score ?? fallback.ml_telemetry.lexicon_sentiment_score,
+        prob_up: raw.ml_signals?.prob_up ?? fallback.ml_telemetry.prob_up,
         anomaly_flag: raw.ml_signals?.anomaly_flag ?? fallback.ml_telemetry.anomaly_flag,
       },
     };

@@ -33,6 +33,7 @@ export interface AnalysisResult {
   ml_telemetry: {
     feature_importance_ranking: string[];
     lexicon_sentiment_score: number;
+    prob_up: number | null;
     anomaly_flag: boolean;
   };
 }
