@@ -1,6 +1,7 @@
 import Groq from "groq-sdk";
 import { tavily } from "@tavily/core";
 import { evaluateAlerts, insertScore, pruneOld } from "@/lib/db";
+import { isValidTickerSymbol, normalizeRawTicker } from "@/lib/ticker";
 import type { AnalysisResult } from "@/app/types";
 
 console.log("ENV CHECK:", {
@@ -101,8 +102,8 @@ async function searchYahooTicker(query: string): Promise<string | null> {
 // Ticker resolution via LLM; handles stocks, ETFs, crypto, futures globally
 // ---------------------------------------------------------------------------
 async function resolveTickerFromQuery(query: string): Promise<string> {
-  const rawTickerMatch = query.trim().match(/^[A-Z0-9]{1,20}([-=.][A-Z0-9]{1,6})?$/);
-  if (rawTickerMatch) return query.trim().toUpperCase();
+  const rawTicker = normalizeRawTicker(query);
+  if (rawTicker) return rawTicker;
 
   try {
     const nameCompletion = await groq.chat.completions.create({
@@ -176,7 +177,7 @@ If unknown, return {"ticker": "SPY"}.`,
     const tickerParsed = JSON.parse(tickerRaw);
     const llmTicker = tickerParsed?.ticker?.trim().toUpperCase();
 
-    if (!llmTicker || !/^[A-Z0-9]{1,20}([-=.][A-Z0-9]{1,6})?$/.test(llmTicker)) return "SPY";
+    if (!llmTicker || !isValidTickerSymbol(llmTicker)) return "SPY";
 
     const finalVerified = await verifyYahooTicker(llmTicker);
     console.log(`[Ticker Debug] LLM fallback ticker "${llmTicker}" verified: ${finalVerified}`);
