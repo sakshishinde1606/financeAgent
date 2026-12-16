@@ -234,33 +234,119 @@ function TickerTape() {
 }
 
 // ─── API fetch ────────────────────────────────
+type TickerSuggestion = {
+  symbol: string;
+  name?: string;
+};
+type TickerAttempt = {
+  stage: string;
+  ok: boolean;
+  detail?: string;
+};
+type AnalysisUiError = {
+  title: string;
+  details?: string;
+  status?: number;
+  tried?: TickerAttempt[];
+  suggestions?: TickerSuggestion[];
+};
+type AnalyzeApiResponse = Partial<AnalysisResult> & {
+  error?: string;
+  details?: string;
+  tried?: unknown;
+  suggestions?: unknown;
+};
+class AnalysisRequestError extends Error {
+  readonly info: AnalysisUiError;
+  constructor(info: AnalysisUiError) {
+    super(info.title);
+    this.name = 'AnalysisRequestError';
+    this.info = info;
+  }
+}
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+function toAnalysisUiError(error: unknown): AnalysisUiError {
+  if (error instanceof AnalysisRequestError) return error.info;
+  return { title: 'Analysis failed', details: errorText(error) };
+}
+function normalizeSuggestions(value: unknown): TickerSuggestion[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const entry = item as { symbol?: unknown; name?: unknown };
+    if (typeof entry.symbol !== 'string' || !entry.symbol.trim()) return [];
+    const suggestion: TickerSuggestion = { symbol: entry.symbol.trim().toUpperCase() };
+    if (typeof entry.name === 'string') suggestion.name = entry.name;
+    return [suggestion];
+  }).slice(0, 3);
+  return items.length ? items : undefined;
+}
+function normalizeTried(value: unknown): TickerAttempt[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const entry = item as { stage?: unknown; ok?: unknown; detail?: unknown };
+    if (typeof entry.stage !== 'string' || !entry.stage.trim()) return [];
+    const attempt: TickerAttempt = { stage: entry.stage, ok: entry.ok === true };
+    if (typeof entry.detail === 'string') attempt.detail = entry.detail;
+    return [attempt];
+  });
+  return items.length ? items : undefined;
+}
+function buildRequestError(raw: AnalyzeApiResponse | null, status: number): AnalysisRequestError {
+  const title = typeof raw?.error === 'string' && raw.error.trim()
+    ? raw.error.trim()
+    : 'Request failed (' + status + ')';
+  const details = typeof raw?.details === 'string' && raw.details.trim()
+    ? raw.details.trim()
+    : undefined;
+  return new AnalysisRequestError({
+    title,
+    details,
+    status,
+    tried: normalizeTried(raw?.tried),
+    suggestions: normalizeSuggestions(raw?.suggestions),
+  });
+}
 async function fetchAnalysis(query: string): Promise<AnalysisResult> {
-  const res = await fetch("/api/analyze", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+  const res = await fetch('/api/analyze', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ query }),
   });
-  if (!res.ok) throw new Error(`Backend error ${res.status}`);
-  const raw = await res.json();
-  if (raw.error) throw new Error(raw.details || raw.error);
+  let raw: AnalyzeApiResponse | null = null;
+  try {
+    raw = (await res.json()) as AnalyzeApiResponse;
+  } catch (error) {
+    console.error('[page] stage failed', {
+      stage: 'api.parseResponse',
+      query,
+      error: errorText(error),
+    });
+  }
+  if (!res.ok) throw buildRequestError(raw, res.status);
+  if (!raw) throw new AnalysisRequestError({ title: 'Invalid response from server' });
+  if (raw.error) throw buildRequestError(raw, res.status);
   return {
-    ticker: raw.ticker || raw.resolved_ticker || "N/A",
+    ticker: raw.ticker || raw.resolved_ticker || 'N/A',
     live_price: raw.live_price ?? 0,
     sentiment_score: raw.sentiment_score ?? 50,
     key_findings: raw.key_findings || [],
-    unbiased_check: raw.unbiased_check || "",
-    macro_context: raw.macro_context || "",
-    agent_logs: raw.agent_logs || { sentiment: "", auditor: "", risk: "" },
-    resolved_ticker: raw.resolved_ticker || "",
+    unbiased_check: raw.unbiased_check || '',
+    macro_context: raw.macro_context || '',
+    agent_logs: raw.agent_logs || { sentiment: '', auditor: '', risk: '' },
+    resolved_ticker: raw.resolved_ticker || '',
     received_query: raw.received_query || query,
     macro_telemetry: raw.macro_telemetry || {
-      us_10y_yield:0,vix_close:0,dxy:0,dxy_regime:"UNKNOWN",
-      put_call_ratio:1,options_regime:"NEUTRAL",
-      liquidity_regime:"UNKNOWN",volatility_regime:"UNKNOWN"
+      us_10y_yield:0,vix_close:0,dxy:0,dxy_regime:'UNKNOWN',
+      put_call_ratio:1,options_regime:'NEUTRAL',
+      liquidity_regime:'UNKNOWN',volatility_regime:'UNKNOWN'
     },
     indicators: raw.indicators || {
-      rsi:50,macd_status:"NEUTRAL",bollinger_zone:"NEUTRAL",
-      average_true_range:0,volatility_profile:"UNKNOWN",volume_conviction:"UNKNOWN"
+      rsi:50,macd_status:'NEUTRAL',bollinger_zone:'NEUTRAL',
+      average_true_range:0,volatility_profile:'UNKNOWN',volume_conviction:'UNKNOWN'
     },
     ml_telemetry: raw.ml_telemetry || {
       feature_importance_ranking:[],
@@ -280,19 +366,24 @@ export default function Home() {
   const [portfolio, setPortfolio] = useState<AnalysisResult[]>([]);
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [watchlistOpen, setWatchlistOpen] = useState(false);
+  const [analysisError, setAnalysisError] = useState<AnalysisUiError | null>(null);
   
   const delay = (ms: number) => new Promise(r=>setTimeout(r,ms));
 
   const runAnalysis = async (q: string) => {
     if (!q.trim()) return;
-    setQuery(q); setView("loading"); setStep(0);
+    setAnalysisError(null); setQuery(q); setView('loading'); setStep(0);
     const p = fetchAnalysis(q);
     try {
       await delay(850); setStep(1);
       await delay(900); setStep(2);
       const [r] = await Promise.all([p, delay(500)]);
       setData(r); setView("dashboard");
-    } catch(e) { alert(e instanceof Error ? e.message : String(e)); setView("search"); }
+    } catch (error) {
+      console.error('[page] stage failed', { stage: 'analyze', query: q, error: errorText(error) });
+      setAnalysisError(toAnalysisUiError(error));
+      setView('search');
+    }
   };
 
   const addToPortfolio = useCallback(async (q: string) => {
@@ -301,7 +392,10 @@ export default function Home() {
     try {
       const r = await fetchAnalysis(q);
       setPortfolio(p=>[...p.filter(x=>x.ticker!==r.ticker),r]);
-    } catch(e) { alert(`Failed: ${e instanceof Error ? e.message : String(e)}`); }
+    } catch (error) {
+      console.error('[page] stage failed', { stage: 'portfolio.add', query: q, error: errorText(error) });
+      setAnalysisError(toAnalysisUiError(error));
+    }
     finally { setBusy(b=>{const n=new Set(b);n.delete(k);return n;}); }
   },[]);
 
@@ -310,7 +404,10 @@ export default function Home() {
     try {
       const r = await fetchAnalysis(ticker);
       setPortfolio(p=>p.map(x=>x.ticker===ticker?r:x));
-    } catch{}
+    } catch (error) {
+      console.error('[page] stage failed', { stage: 'portfolio.refresh', query: ticker, error: errorText(error) });
+      setAnalysisError(toAnalysisUiError(error));
+    }
     finally { setBusy(b=>{const n=new Set(b);n.delete(ticker);return n;}); }
   },[]);
 
@@ -323,7 +420,7 @@ export default function Home() {
     setView("portfolio");
   };
 
-  const reset = () => { setView("search"); setQuery(""); setData(null); };
+  const reset = () => { setAnalysisError(null); setView("search"); setQuery(""); setData(null); };
 
   const samples = ["TSLA","Gold","Nvidia","Bitcoin","Silver"];
 
@@ -965,6 +1062,77 @@ export default function Home() {
           Live ML pipeline
         </span>
       </footer>
+      <AnimatePresence>
+        {analysisError && (
+          <motion.div
+            key='analysis-error'
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            style={{
+              position: 'fixed', inset: 0, zIndex: 120,
+              background: 'rgba(0,0,0,0.55)', backdropFilter: 'blur(4px)',
+              display: 'flex', alignItems: 'center', justifyContent: 'center',
+              padding: '24px'
+            }}
+            onClick={() => setAnalysisError(null)}
+          >
+            <motion.div
+              role='alertdialog'
+              aria-modal='true'
+              aria-labelledby='analysis-error-title'
+              initial={{ opacity: 0, y: 10, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 8 }}
+              onClick={(event) => event.stopPropagation()}
+              style={{
+                width: '100%', maxWidth: 460, borderRadius: 18,
+                background: '#11141d', border: '1px solid rgba(240,80,79,0.28)',
+                boxShadow: '0 24px 70px rgba(0,0,0,0.45)', padding: 22
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+                <AlertTriangle style={{ width: 18, height: 18, color: P.red, flexShrink: 0 }} />
+                <h2 id='analysis-error-title' style={{ fontFamily: 'Syne, sans-serif', fontSize: 17, fontWeight: 700, color: P.text, margin: 0, flex: 1 }}>
+                  {analysisError.title}
+                </h2>
+                <button type='button' aria-label='Close error' onClick={() => setAnalysisError(null)} style={{ background: 'none', border: 'none', color: P.faint, cursor: 'pointer', padding: 2 }}>
+                  <X style={{ width: 17, height: 17 }} />
+                </button>
+              </div>
+              {analysisError.details && (
+                <p style={{ fontFamily: 'Instrument Sans, sans-serif', fontSize: 14, lineHeight: 1.6, color: P.dim, margin: '0 0 16px' }}>
+                  {analysisError.details}
+                </p>
+              )}
+              {analysisError.suggestions && analysisError.suggestions.length > 0 && (
+                <div style={{ marginBottom: 16 }}>
+                  <p style={{ fontFamily: 'IBM Plex Mono, monospace', fontSize: 10, letterSpacing: '0.1em', color: P.faint, marginBottom: 8 }}>
+                    DID YOU MEAN
+                  </p>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {analysisError.suggestions.map((suggestion) => (
+                      <button key={suggestion.symbol} type='button' onClick={() => { setAnalysisError(null); runAnalysis(suggestion.symbol); }} style={{ display: 'flex', alignItems: 'center', gap: 10, textAlign: 'left', padding: '9px 12px', borderRadius: 10, cursor: 'pointer', background: 'rgba(91,141,238,0.08)', border: '1px solid rgba(91,141,238,0.2)', color: P.text }}>
+                        <span style={{ fontFamily: 'IBM Plex Mono, monospace', fontSize: 12, color: P.blue }}>
+                          {suggestion.symbol}
+                        </span>
+                        {suggestion.name && (
+                          <span style={{ fontFamily: 'Instrument Sans, sans-serif', fontSize: 13, color: P.dim }}>
+                            {suggestion.name}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <button type='button' onClick={() => setAnalysisError(null)} style={{ width: '100%', padding: '10px 14px', borderRadius: 10, cursor: 'pointer', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.09)', color: P.dim, fontFamily: 'Syne, sans-serif', fontSize: 13, fontWeight: 700 }}>
+                Close
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
       {/* Watchlist slide-in panel */}
 <AnimatePresence>
   {watchlistOpen && (

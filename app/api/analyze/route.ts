@@ -19,6 +19,8 @@ export async function POST(request: Request) {
           ...(outcome.details !== undefined ? { details: outcome.details } : {}),
           ...(outcome.resolved_ticker !== undefined ? { resolved_ticker: outcome.resolved_ticker } : {}),
           ...(outcome.received_query !== undefined ? { received_query: outcome.received_query } : {}),
+          ...(outcome.tried !== undefined ? { tried: outcome.tried } : {}),
+          ...(outcome.suggestions !== undefined ? { suggestions: outcome.suggestions } : {}),
         },
         { status: outcome.status }
       );

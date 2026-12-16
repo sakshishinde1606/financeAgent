@@ -1,4 +1,5 @@
 import os
+import warnings
 import json
 from pathlib import Path
 
@@ -95,6 +96,35 @@ def _load_json(path: Path) -> dict:
     except Exception:
         return {}
 
+
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if np.isfinite(number) else default
+
+
+def sanitize_for_json(obj):
+    """Recursively convert numpy types and non-finite floats into JSON-safe values."""
+    if isinstance(obj, dict):
+        return {str(key): sanitize_for_json(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [sanitize_for_json(value) for value in obj]
+    if isinstance(obj, np.ndarray):
+        return sanitize_for_json(obj.tolist())
+    if isinstance(obj, (np.bool_, bool)):
+        return bool(obj)
+    if isinstance(obj, (np.integer, int)):
+        return int(obj)
+    if isinstance(obj, (np.floating, float)):
+        number = float(obj)
+        return number if np.isfinite(number) else None
+    if obj is pd.NA or obj is pd.NaT:
+        return None
+    return obj
+
+
 def get_options_put_call_ratio() -> dict:
     current_time = time.time()
     if OPTIONS_CACHE["data"] and current_time < OPTIONS_CACHE["expiry"]:
@@ -114,6 +144,8 @@ def get_options_put_call_ratio() -> dict:
             if data_lines:
                 last = data_lines[-1].split(",")
                 ratio = float(last[1])
+                if not np.isfinite(ratio):
+                    return fallback
                 regime = (
                     "BEARISH_HEDGING" if ratio > 1.0
                     else "BULLISH_COMPLACENCY" if ratio < 0.7
@@ -440,7 +472,7 @@ def _build_feature_frame(
     }
     features = lgbm_features or DEFAULT_FEATURE_COLS
     return pd.DataFrame(
-        [[float(values.get(name, 0.0)) for name in features]],
+        [[_safe_float(values.get(name, 0.0), 0.0) for name in features]],
         columns=features,
     )
 
@@ -462,10 +494,49 @@ def compute_prob_up(
             rsi, macd_diff, bb_position, bb_width, atr_pct, vol_10d, volume_ratio
         )
         probability = float(lgbm_model.predict_proba(frame)[0][1])
+        if not np.isfinite(probability):
+            return None
         return round(probability, 4)
     except Exception as e:
         print(f"[LightGBM] Probability inference failed: {e}")
         return None
+
+
+def _positive_class_shap_values(raw_shap, n_features: int) -> np.ndarray:
+    """Extract one positive-class SHAP vector across shap output shapes."""
+    if isinstance(raw_shap, list):
+        if not raw_shap:
+            raise ValueError("SHAP returned an empty list")
+        values = np.asarray(raw_shap[-1], dtype=float)
+    else:
+        values = np.asarray(raw_shap, dtype=float)
+
+    if values.ndim == 3:
+        if values.shape[-1] == n_features and values.shape[0] > 1:
+            values = values[-1, 0]
+        elif values.shape[1] == n_features and values.shape[-1] > 1:
+            values = values[0, :, -1]
+        elif values.shape[0] == 1:
+            values = values[0]
+        else:
+            values = values[0]
+
+    if values.ndim == 2:
+        if values.shape[0] == 1 and values.shape[1] >= n_features:
+            values = values[0]
+        elif values.shape[1] == 1 and values.shape[0] == n_features:
+            values = values[:, 0]
+        elif values.shape[0] > 1 and values.shape[1] == n_features:
+            values = values[-1]
+        elif values.shape[0] == 1:
+            values = values[0]
+        else:
+            values = values[0]
+
+    values = np.ravel(values)
+    if values.size < n_features:
+        values = np.pad(values, (0, n_features - values.size))
+    return values[:n_features]
 
 
 def compute_feature_importance(
@@ -497,29 +568,17 @@ def compute_feature_importance(
             rsi, macd_diff, bb_position, bb_width, atr_pct, vol_10d, volume_ratio
         )
         explainer = _get_shap_explainer()
-        raw_shap = explainer.shap_values(frame)
-
-        if isinstance(raw_shap, list):
-            shap_values = np.asarray(raw_shap[-1])
-        else:
-            shap_values = np.asarray(raw_shap)
-
-        if shap_values.ndim == 3:
-            if shap_values.shape[0] == 1:
-                shap_values = shap_values[0]
-                if shap_values.shape[-1] > 1:
-                    shap_values = shap_values[:, -1]
-            elif shap_values.shape[-1] > 1:
-                shap_values = shap_values[:, :, -1]
-
-        if shap_values.ndim == 2:
-            shap_row = shap_values[0]
-        else:
-            shap_row = shap_values.reshape(-1)
-
         feature_names = list(frame.columns)
-        if len(shap_row) != len(feature_names):
-            shap_row = shap_row[: len(feature_names)]
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="LightGBM binary classifier with TreeExplainer shap values output has changed to a list of ndarray",
+                category=UserWarning,
+            )
+            raw_shap = explainer.shap_values(frame)
+
+        shap_row = _positive_class_shap_values(raw_shap, len(feature_names))
+        shap_row = np.nan_to_num(shap_row, nan=0.0, posinf=0.0, neginf=0.0)
 
         ranked = sorted(
             zip(feature_names, np.abs(shap_row)),
@@ -648,25 +707,33 @@ async def analyze_asset(body: AnalyzeRequest):
         if anomaly_detector is None:
             print("[WARNING] Isolation Forest not loaded — anomaly_flag will return False.")
 
+        df.columns = [col.lower() for col in df.columns]
+        if df.empty or "close" not in df.columns:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Ticker '{asset_ticker}' returned insufficient history ({len(df)} bars)."
+            )
+
+        required_columns = [col for col in ("close", "high", "low") if col in df.columns]
+        df = df.dropna(subset=required_columns)
         if df.empty or len(df) < MIN_HISTORY_BARS:
             raise HTTPException(
                 status_code=404,
                 detail=f"Ticker '{asset_ticker}' returned insufficient history ({len(df)} bars)."
             )
 
-        df.columns = [col.lower() for col in df.columns]
         df = compute_indicators(df)
 
         latest_row = df.iloc[-1]
         recent_window = df.iloc[-3:]
-        live_price = float(latest_row["close"])
+        live_price = _safe_float(latest_row["close"], 0.0)
 
-        rsi_val = float(latest_row["rsi"]) if not pd.isna(latest_row["rsi"]) else 50.0
+        rsi_val = _safe_float(latest_row["rsi"], 50.0)
         macd_status = compute_macd_status(recent_window)
         bollinger_zone = compute_bollinger_zone(
             live_price, latest_row["bb_upper"], latest_row["bb_lower"]
         )
-        atr_val = float(latest_row["atr"]) if not pd.isna(latest_row["atr"]) else 0.0
+        atr_val = _safe_float(latest_row["atr"], 0.0)
         volatility_profile = (
             "HIGH_VOLATILITY"
             if atr_val > (live_price * ATR_VOLATILITY_THRESHOLD)
@@ -679,23 +746,44 @@ async def analyze_asset(body: AnalyzeRequest):
         # --- Compute LightGBM input features ---
         bb_upper = latest_row["bb_upper"]
         bb_lower = latest_row["bb_lower"]
-        bb_width = float(bb_upper - bb_lower) if not (pd.isna(bb_upper) or pd.isna(bb_lower)) else 0.0
-        bb_position = float(
-            (live_price - bb_lower) / (bb_width + 1e-9)
-        ) if bb_width > 0 else 0.5
+        bb_width = 0.0
+        bb_position = 0.5
+        if not pd.isna(bb_upper) and not pd.isna(bb_lower):
+            upper = float(bb_upper)
+            lower = float(bb_lower)
+            if np.isfinite(upper) and np.isfinite(lower):
+                bb_width = _safe_float(upper - lower, 0.0)
+                if bb_width > 0:
+                    bb_position = _safe_float(
+                        (live_price - lower) / (bb_width + 1e-9), 0.5
+                    )
 
         macd_val = latest_row["macd"]
         macd_sig = latest_row["macd_signal"]
-        macd_diff = float(macd_val - macd_sig) if not (pd.isna(macd_val) or pd.isna(macd_sig)) else 0.0
+        macd_diff = 0.0
+        if not pd.isna(macd_val) and not pd.isna(macd_sig):
+            macd_diff = _safe_float(float(macd_val) - float(macd_sig), 0.0)
 
-        returns_series = np.log(df["close"] / df["close"].shift(1))
-        vol_10d = float(returns_series.iloc[-10:].std()) if len(df) >= 10 else 0.0
+        close_series = df["close"].astype(float)
+        price_ratio = close_series / close_series.shift(1)
+        returns_series = np.log(price_ratio.where(price_ratio > 0))
+        returns_series = returns_series.replace([np.inf, -np.inf], np.nan)
+        vol_10d = _safe_float(returns_series.iloc[-10:].std(), 0.0) if len(df) >= 10 else 0.0
 
-        volume_ma20 = df["volume"].iloc[-20:].mean() if "volume" in df.columns else 1.0
-        latest_volume = float(latest_row.get("volume", 0))
-        volume_ratio = float(latest_volume / (volume_ma20 + 1e-9)) if not pd.isna(volume_ma20) else 1.0
+        if "volume" in df.columns:
+            volume_ma20 = df["volume"].iloc[-20:].astype(float).mean()
+            latest_volume = float(latest_row["volume"])
+        else:
+            volume_ma20 = np.nan
+            latest_volume = np.nan
+        if np.isfinite(latest_volume) and np.isfinite(volume_ma20) and volume_ma20 > 0:
+            volume_ratio = _safe_float(latest_volume / volume_ma20, 1.0)
+        elif np.isfinite(latest_volume) and latest_volume == 0:
+            volume_ratio = 0.0
+        else:
+            volume_ratio = 1.0
 
-        atr_pct = atr_val / live_price if live_price > 0 else 0.0
+        atr_pct = _safe_float(atr_val / live_price, 0.0) if live_price > 0 else 0.0
 
         # --- ML layer ---
         lexicon_score = compute_lexicon_sentiment(news_context)
@@ -713,7 +801,7 @@ async def analyze_asset(body: AnalyzeRequest):
             rsi_val, macd_status, bollinger_zone, macro, lexicon_score, options_data
         )
 
-        return {
+        response = {
             "status": "success",
             "ticker": asset_ticker,
             "live_price": round(live_price, 2),
@@ -742,6 +830,7 @@ async def analyze_asset(body: AnalyzeRequest):
                 "anomaly_flag": anomaly_flag
             }
         }
+        return sanitize_for_json(response)
 
     except HTTPException:
         raise

@@ -1,7 +1,8 @@
 import Groq from "groq-sdk";
 import { tavily } from "@tavily/core";
+import YahooFinance from "yahoo-finance2";
 import { evaluateAlerts, insertScore, pruneOld } from "@/lib/db";
-import { isValidTickerSymbol, normalizeRawTicker } from "@/lib/ticker";
+import { isValidTickerSymbol, normalizeRawTicker, resolveLocalTicker } from "@/lib/ticker";
 import type { AnalysisResult } from "@/app/types";
 
 console.log("ENV CHECK:", {
@@ -16,10 +17,11 @@ if (!groqApiKey) throw new Error("GROQ_API_KEY not set");
 if (!tavilyApiKey) throw new Error("TAVILY_API_KEY not set");
 
 const PYTHON_ENGINE_URL = process.env.PYTHON_ENGINE_URL ?? "http://127.0.0.1:8000";
+const GROQ_MODEL = "openai/gpt-oss-120b";
 
 const groq = new Groq({ apiKey: groqApiKey });
 const tvly = tavily({ apiKey: tavilyApiKey });
-
+const yahooFinance = new YahooFinance({ suppressNotices: ["yahooSurvey"], versionCheck: false });
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -55,6 +57,18 @@ interface QuantData {
   ml_telemetry: MLTelemetry;
 }
 
+export interface TickerResolutionAttempt {
+  stage: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface TickerSuggestion {
+  symbol: string;
+  name?: string;
+  quoteType?: string;
+}
+
 export type AnalyzeOutcome =
   | { ok: true; data: AnalysisResult }
   | {
@@ -64,130 +78,226 @@ export type AnalyzeOutcome =
       details?: string;
       resolved_ticker?: string;
       received_query?: string;
+      tried?: TickerResolutionAttempt[];
+      suggestions?: TickerSuggestion[];
     };
 
-async function verifyYahooTicker(ticker: string): Promise<boolean> {
+interface YahooQuoteResult {
+  symbol?: string;
+  shortname?: string;
+  longname?: string;
+  quoteType?: string;
+}
+
+interface YahooSearchResult {
+  quotes?: YahooQuoteResult[];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function logStageError(stage: string, query: string, error: unknown): void {
+  console.error("[ticker] stage failed", { stage, query, error: errorMessage(error) });
+}
+
+async function verifyYahooTicker(ticker: string, query: string): Promise<{ ok: boolean; detail: string }> {
   try {
-    const res = await fetch(
-      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=5d`,
-      { signal: AbortSignal.timeout(3000), headers: { "User-Agent": "Mozilla/5.0" } }
-    );
-    if (!res.ok) return false;
-    const data = await res.json();
-    return !!data?.chart?.result?.[0];
-  } catch {
-    return false;
+    const quote = (await yahooFinance.quote(ticker, {}, { validateResult: false })) as
+      | { symbol?: string; quoteType?: string }
+      | undefined;
+    const quoteType = String(quote?.quoteType ?? "").toUpperCase();
+    if (!quote?.symbol || quoteType === "NONE") {
+      return { ok: false, detail: "No Yahoo quote found for " + ticker };
+    }
+    return { ok: true, detail: "Yahoo verified " + quote.symbol };
+  } catch (error) {
+    logStageError("yahoo.quote", query, error);
+    return { ok: false, detail: errorMessage(error) };
   }
 }
 
-async function searchYahooTicker(query: string): Promise<string | null> {
-  try {
-    const res = await fetch(
-      `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=5&newsCount=0`,
-      { signal: AbortSignal.timeout(3000), headers: { "User-Agent": "Mozilla/5.0" } }
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as { quotes?: Array<{ quoteType?: string; symbol?: string }> };
-    const quotes = data?.quotes;
-    if (!quotes || quotes.length === 0) return null;
-    const preferred = quotes.find((q) => q.quoteType === "EQUITY")
-      ?? quotes.find((q) => q.quoteType === "ETF")
-      ?? quotes[0];
-    return preferred?.symbol ?? null;
-  } catch {
-    return null;
-  }
+async function searchYahooTicker(query: string): Promise<{ quotes: YahooQuoteResult[]; suggestions: TickerSuggestion[] }> {
+  const result = (await yahooFinance.search(
+    query,
+    { quotesCount: 5, newsCount: 0 },
+    { validateResult: false }
+  )) as YahooSearchResult;
+  const quotes = Array.isArray(result?.quotes) ? result.quotes : [];
+  const suggestions = quotes
+    .filter((quote) => typeof quote?.symbol === "string" && quote.symbol.trim().length > 0)
+    .map((quote) => ({
+      symbol: quote.symbol!.trim().toUpperCase(),
+      name: quote.shortname || quote.longname || undefined,
+      quoteType: quote.quoteType ? String(quote.quoteType).toUpperCase() : undefined,
+    }))
+    .slice(0, 3);
+  return { quotes, suggestions };
 }
 
+function pickBestYahooQuote(
+  quotes: YahooQuoteResult[],
+  assetType: string | null,
+  searchQuery: string
+): YahooQuoteResult | null {
+  const valid = quotes.filter((quote) => typeof quote?.symbol === "string" && quote.symbol.trim().length > 0);
+  if (valid.length === 0) return null;
+  const exact = valid.find((quote) => quote.symbol!.trim().toUpperCase() === searchQuery.trim().toUpperCase());
+  if (exact) return exact;
+  const preferredTypes =
+    assetType === "CRYPTO" ? ["CRYPTOCURRENCY"]
+    : assetType === "COMMODITY" ? ["FUTURE", "INDEX"]
+    : assetType === "ETF" ? ["ETF"]
+    : assetType === "EQUITY" ? ["EQUITY"]
+    : [];
+  for (const type of preferredTypes) {
+    const match = valid.find((quote) => String(quote.quoteType ?? "").toUpperCase() === type);
+    if (match) return match;
+  }
+  return valid[0];
+}
+
+type TickerResolution =
+  | { ok: true; ticker: string }
+  | { ok: false; details: string; tried: TickerResolutionAttempt[]; suggestions: TickerSuggestion[] };
+
 // ---------------------------------------------------------------------------
-// Ticker resolution via LLM; handles stocks, ETFs, crypto, futures globally
+// Ticker resolution: local map -> raw ticker verify -> Groq -> Yahoo
 // ---------------------------------------------------------------------------
-async function resolveTickerFromQuery(query: string): Promise<string> {
+export async function resolveTickerFromQuery(query: string): Promise<TickerResolution> {
+  const tried: TickerResolutionAttempt[] = [];
+  const suggestions: TickerSuggestion[] = [];
+
+  const localTicker = resolveLocalTicker(query);
+  if (localTicker) {
+    tried.push({ stage: "local_map", ok: true, detail: localTicker });
+    return { ok: true, ticker: localTicker };
+  }
+
+  if (!query.trim()) {
+    tried.push({ stage: "local_map", ok: true, detail: "SPY (no asset provided)" });
+    return { ok: true, ticker: "SPY" };
+  }
+
   const rawTicker = normalizeRawTicker(query);
-  if (rawTicker) return rawTicker;
+  if (rawTicker) {
+    const verification = await verifyYahooTicker(rawTicker, query);
+    tried.push({ stage: "raw_ticker.verify", ok: verification.ok, detail: verification.detail });
+    if (verification.ok) {
+      tried.push({ stage: "raw_ticker", ok: true, detail: rawTicker });
+      return { ok: true, ticker: rawTicker };
+    }
+  }
 
+  let extractedName: string | null = null;
+  let assetType: string | null = null;
   try {
+    const extractPrompt = [
+      "You are a financial query parser.",
+      "Extract the company name, stock name, or financial asset from the user query.",
+      "Rules:",
+      "- Return ONLY a JSON object: {\"name\": \"EXTRACTED NAME\", \"type\": \"EQUITY|CRYPTO|COMMODITY|ETF|UNKNOWN\"}",
+      "- Extract the raw name as mentioned - do not convert to ticker symbols",
+      "- If the query is a question like \"is X safe to buy\", extract X",
+      "- If no company or asset is mentioned, return {\"name\": \"NONE\", \"type\": \"UNKNOWN\"}",
+      "- Never return explanations, only the JSON object",
+    ].join("\n");
     const nameCompletion = await groq.chat.completions.create({
       messages: [
-        {
-          role: "system",
-          content: `You are a financial query parser.
-Extract the company name, stock name, or financial asset from the user query.
-
-RULES:
-- Return ONLY a JSON object: {"name": "EXTRACTED NAME", "type": "EQUITY|CRYPTO|COMMODITY|ETF|UNKNOWN"}
-- Extract the raw name as mentioned - do not convert to ticker symbols
-- If the query is a question like "is X safe to buy", extract X
-- If no company or asset is mentioned, return {"name": "SP500", "type": "ETF"}
-- Never return explanations, only the JSON object`,
-        },
-        {
-          role: "user",
-          content: `Extract asset name from: "${query}"`,
-        },
+        { role: "system", content: extractPrompt },
+        { role: "user", content: "Extract asset name from: \"" + query + "\"" },
       ],
-      model: "llama-3.3-70b-versatile",
+      model: GROQ_MODEL,
       temperature: 0,
       response_format: { type: "json_object" },
-      max_tokens: 50,
+      max_completion_tokens: 300,
+      reasoning_effort: 'low',
     });
-
     const nameRaw = nameCompletion.choices[0]?.message?.content;
-    if (!nameRaw) return "SPY";
-
+    if (!nameRaw) throw new Error("Groq returned empty name extraction response");
     const nameParsed = JSON.parse(nameRaw);
-    const extractedName = nameParsed?.name?.trim();
-    const assetType = nameParsed?.type?.trim();
-
-    console.log(`[Ticker Debug] Extracted name: "${extractedName}", type: "${assetType}"`);
-
-    if (!extractedName || extractedName === "SP500") return "SPY";
-
-    const searchResult = await searchYahooTicker(extractedName);
-    console.log(`[Ticker Debug] Yahoo search for "${extractedName}": "${searchResult}"`);
-
-    if (searchResult) {
-      const verified = await verifyYahooTicker(searchResult);
-      console.log(`[Ticker Debug] Verified "${searchResult}": ${verified}`);
-      if (verified) return searchResult;
+    const name = typeof nameParsed?.name === "string" ? nameParsed.name.trim() : "";
+    assetType = typeof nameParsed?.type === "string" ? nameParsed.type.trim().toUpperCase() : null;
+    if (!name || name.toUpperCase() === "NONE") {
+      tried.push({ stage: "groq.extractName", ok: true, detail: "No asset name extracted" });
+    } else {
+      extractedName = name;
+      tried.push({ stage: "groq.extractName", ok: true, detail: name });
     }
-
-    const tickerCompletion = await groq.chat.completions.create({
-      messages: [
-        {
-          role: "system",
-          content: `You are a financial ticker extraction engine.
-Return ONLY a JSON object: {"ticker": "SYMBOL"}
-Use Yahoo Finance format. For Indian NSE stocks append .NS, BSE append .BO.
-If unknown, return {"ticker": "SPY"}.`,
-        },
-        {
-          role: "user",
-          content: `Ticker symbol for: "${extractedName}"`,
-        },
-      ],
-      model: "llama-3.3-70b-versatile",
-      temperature: 0,
-      response_format: { type: "json_object" },
-      max_tokens: 30,
-    });
-
-    const tickerRaw = tickerCompletion.choices[0]?.message?.content;
-    if (!tickerRaw) return "SPY";
-
-    const tickerParsed = JSON.parse(tickerRaw);
-    const llmTicker = tickerParsed?.ticker?.trim().toUpperCase();
-
-    if (!llmTicker || !isValidTickerSymbol(llmTicker)) return "SPY";
-
-    const finalVerified = await verifyYahooTicker(llmTicker);
-    console.log(`[Ticker Debug] LLM fallback ticker "${llmTicker}" verified: ${finalVerified}`);
-
-    return finalVerified ? llmTicker : "SPY";
-
-  } catch {
-    return "SPY";
+  } catch (error) {
+    logStageError("groq.extractName", query, error);
+    tried.push({ stage: "groq.extractName", ok: false, detail: errorMessage(error) });
   }
+
+  const searchQuery = extractedName ?? query.trim();
+  if (searchQuery) {
+    try {
+      const search = await searchYahooTicker(searchQuery);
+      suggestions.push(...search.suggestions);
+      const best = pickBestYahooQuote(search.quotes, assetType, searchQuery);
+      tried.push({
+        stage: "yahoo.search",
+        ok: Boolean(best?.symbol),
+        detail: best?.symbol ? "Matched " + best.symbol : "No quotes returned",
+      });
+      if (best?.symbol) {
+        const symbol = best.symbol.trim().toUpperCase();
+        const verification = await verifyYahooTicker(symbol, query);
+        tried.push({ stage: "yahoo.quote", ok: verification.ok, detail: verification.detail });
+        if (verification.ok) return { ok: true, ticker: symbol };
+      }
+    } catch (error) {
+      logStageError("yahoo.search", searchQuery, error);
+      tried.push({ stage: "yahoo.search", ok: false, detail: errorMessage(error) });
+    }
+  }
+
+  if (extractedName) {
+    try {
+      const tickerPrompt = [
+        "You are a financial ticker extraction engine.",
+        "Return ONLY a JSON object: {\"ticker\": \"SYMBOL\"}",
+        "Use Yahoo Finance format. For Indian NSE stocks append .NS, BSE append .BO.",
+        "If unknown, return {\"ticker\": \"\"}.",
+      ].join("\n");
+      const tickerCompletion = await groq.chat.completions.create({
+        messages: [
+          { role: "system", content: tickerPrompt },
+          { role: "user", content: "Ticker symbol for: \"" + extractedName + "\"" },
+        ],
+        model: GROQ_MODEL,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        max_completion_tokens: 200,
+        reasoning_effort: 'low',
+      });
+      const tickerRaw = tickerCompletion.choices[0]?.message?.content;
+      if (!tickerRaw) throw new Error("Groq returned empty ticker extraction response");
+      const tickerParsed = JSON.parse(tickerRaw);
+      const llmTicker = typeof tickerParsed?.ticker === "string" ? tickerParsed.ticker.trim().toUpperCase() : "";
+      if (llmTicker && llmTicker !== "SPY" && isValidTickerSymbol(llmTicker)) {
+        const verification = await verifyYahooTicker(llmTicker, query);
+        tried.push({ stage: "groq.extractTicker", ok: verification.ok, detail: llmTicker });
+        tried.push({ stage: "yahoo.quote", ok: verification.ok, detail: verification.detail });
+        if (verification.ok) return { ok: true, ticker: llmTicker };
+      } else {
+        tried.push({ stage: "groq.extractTicker", ok: false, detail: "No valid ticker extracted" });
+      }
+    } catch (error) {
+      logStageError("groq.extractTicker", extractedName, error);
+      tried.push({ stage: "groq.extractTicker", ok: false, detail: errorMessage(error) });
+    }
+  }
+
+  const uniqueSuggestions = Array.from(
+    new Map(suggestions.map((item) => [item.symbol, item])).values()
+  ).slice(0, 3);
+  return {
+    ok: false,
+    details: "Could not resolve a ticker for \"" + query + "\".",
+    tried,
+    suggestions: uniqueSuggestions,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -196,13 +306,14 @@ If unknown, return {"ticker": "SPY"}.`,
 async function fetchNews(query: string): Promise<string> {
   try {
     const newsSearch = await tvly.search(
-      `${query} market news analysis`,
+      query + " market news analysis",
       { topic: "news", days: 2, maxResults: 4 }
     );
     return newsSearch.results
-      .map((res) => `[Headline: ${res.title}]\nContext: ${res.content}`)
+      .map((res) => "[Headline: " + res.title + "]\nContext: " + res.content)
       .join("\n\n");
-  } catch {
+  } catch (error) {
+    console.error("[analyze] stage failed", { stage: "tavily.news", query, error: errorMessage(error) });
     return "Recent macroeconomic news stream currently unavailable.";
   }
 }
@@ -210,7 +321,27 @@ async function fetchNews(query: string): Promise<string> {
 // ---------------------------------------------------------------------------
 // Python quant engine fetch
 // ---------------------------------------------------------------------------
-async function fetchQuantData(assetTicker: string, newsContext: string): Promise<QuantData> {
+type QuantFetchOutcome =
+  | { ok: true; data: QuantData }
+  | { ok: false; status: number; error: string; details?: string };
+
+function parseEngineErrorBody(body: string, status: number): string {
+  try {
+    const parsed = JSON.parse(body);
+    const detail = parsed?.detail ?? parsed?.error;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (detail !== undefined) return JSON.stringify(detail);
+  } catch (error) {
+    console.error("[analyze] stage failed", {
+      stage: "parseEngineErrorBody",
+      query: String(status),
+      error: errorMessage(error),
+    });
+  }
+  return body.trim() || `Quant engine returned HTTP ${status}`;
+}
+
+async function fetchQuantData(assetTicker: string, newsContext: string): Promise<QuantFetchOutcome> {
   const fallback: QuantData = {
     ticker: assetTicker,
     live_price: 0,
@@ -252,36 +383,51 @@ async function fetchQuantData(assetTicker: string, newsContext: string): Promise
     });
 
     if (!response.ok) {
-      console.warn(`Python engine returned ${response.status} for ticker ${assetTicker}`);
-      return fallback;
+      const body = await response.text();
+      console.error(
+        `[quant-engine] ${response.status} for ticker ${assetTicker}: ${body}`
+      );
+      const details = parseEngineErrorBody(body, response.status);
+      if (response.status === 404) {
+        return { ok: false, status: 404, error: "Ticker not found", details };
+      }
+      return { ok: false, status: 502, error: "Quant engine error", details };
     }
 
     const raw = await response.json();
-    if (raw.status !== "success") return fallback;
+    if (raw.status !== "success") {
+      const details = "Quant engine returned unexpected status: " + String(raw.status);
+      console.error("[quant-engine] " + details + " for ticker " + assetTicker);
+      return { ok: false, status: 502, error: "Quant engine error", details };
+    }
 
     return {
-      ticker: raw.ticker,
-      live_price: raw.live_price,
-      composite_sentiment_score: raw.composite_sentiment_score,
-      macro_telemetry: raw.macro_telemetry ?? fallback.macro_telemetry,
-      metrics: {
-        rsi: raw.execution_signals.rsi_value,
-        macd_status: raw.execution_signals.macd_confirmed_status,
-        bollinger_zone: raw.execution_signals.bollinger_zone,
-        average_true_range: raw.metrics.average_true_range,
-        volatility_profile: raw.metrics.volatility_profile,
-        volume_conviction: raw.execution_signals.volume_conviction,
-      },
-      ml_telemetry: {
-        feature_importance_ranking: raw.ml_signals?.feature_importance_ranking ?? fallback.ml_telemetry.feature_importance_ranking,
-        lexicon_sentiment_score: raw.ml_signals?.lexicon_sentiment_score ?? fallback.ml_telemetry.lexicon_sentiment_score,
-        prob_up: raw.ml_signals?.prob_up ?? fallback.ml_telemetry.prob_up,
-        anomaly_flag: raw.ml_signals?.anomaly_flag ?? fallback.ml_telemetry.anomaly_flag,
+      ok: true,
+      data: {
+        ticker: raw.ticker,
+        live_price: raw.live_price ?? fallback.live_price,
+        composite_sentiment_score: raw.composite_sentiment_score,
+        macro_telemetry: raw.macro_telemetry ?? fallback.macro_telemetry,
+        metrics: {
+          rsi: raw.execution_signals.rsi_value,
+          macd_status: raw.execution_signals.macd_confirmed_status,
+          bollinger_zone: raw.execution_signals.bollinger_zone,
+          average_true_range: raw.metrics.average_true_range,
+          volatility_profile: raw.metrics.volatility_profile,
+          volume_conviction: raw.execution_signals.volume_conviction,
+        },
+        ml_telemetry: {
+          feature_importance_ranking: raw.ml_signals?.feature_importance_ranking ?? fallback.ml_telemetry.feature_importance_ranking,
+          lexicon_sentiment_score: raw.ml_signals?.lexicon_sentiment_score ?? fallback.ml_telemetry.lexicon_sentiment_score,
+          prob_up: raw.ml_signals?.prob_up ?? fallback.ml_telemetry.prob_up,
+          anomaly_flag: raw.ml_signals?.anomaly_flag ?? fallback.ml_telemetry.anomaly_flag,
+        },
       },
     };
   } catch (err) {
-    console.error("FastAPI engine unreachable - using fallback defaults:", err);
-    return fallback;
+    const details = err instanceof Error ? err.message : String(err);
+    console.error("FastAPI engine unreachable for ticker " + assetTicker + ":", err);
+    return { ok: false, status: 502, error: "Quant engine error", details };
   }
 }
 
@@ -290,22 +436,36 @@ async function fetchQuantData(assetTicker: string, newsContext: string): Promise
 // ---------------------------------------------------------------------------
 export async function analyzeAsset(query: string): Promise<AnalyzeOutcome> {
   try {
-    const [assetTicker, activeNewsContext] = await Promise.all([
+    const [resolution, activeNewsContext] = await Promise.all([
       resolveTickerFromQuery(query),
       fetchNews(query),
     ]);
 
-    const quantData = await fetchQuantData(assetTicker, activeNewsContext);
-    if (quantData.live_price === 0) {
+    if (!resolution.ok) {
       return {
         ok: false,
         status: 404,
-        error: "Ticker not found",
-        details: `Could not retrieve market data for '${assetTicker}'. The symbol may be incorrect or unavailable on Yahoo Finance.`,
+        error: "Could not resolve a ticker",
+        details: resolution.details,
+        tried: resolution.tried,
+        suggestions: resolution.suggestions,
+        received_query: query,
+      };
+    }
+
+    const assetTicker = resolution.ticker;
+    const quantOutcome = await fetchQuantData(assetTicker, activeNewsContext);
+    if (!quantOutcome.ok) {
+      return {
+        ok: false,
+        status: quantOutcome.status,
+        error: quantOutcome.error,
+        ...(quantOutcome.details !== undefined ? { details: quantOutcome.details } : {}),
         resolved_ticker: assetTicker,
         received_query: query,
       };
     }
+    const quantData = quantOutcome.data;
 
     const systemPrompt = `You are a quantitative narrative synthesizer writing three perspectives (sentiment, auditor, risk) in one response.
 The quantitative inputs are computed upstream by the Python engine and supplied in the payload:
@@ -379,7 +539,13 @@ Return this exact JSON structure. Copy numbers and flags verbatim. Write only th
         anomaly: quantData.ml_telemetry.anomaly_flag,
       });
       await pruneOld(90);
-    } catch {}
+    } catch (error) {
+      console.error("[analyze] stage failed", {
+        stage: "db.persistScore",
+        query: quantData.ticker,
+        error: errorMessage(error),
+      });
+    }
 
     try {
       await evaluateAlerts({
@@ -389,7 +555,13 @@ Return this exact JSON structure. Copy numbers and flags verbatim. Write only th
         macd_status: quantData.metrics.macd_status,
         anomaly: quantData.ml_telemetry.anomaly_flag,
       });
-    } catch {}
+    } catch (error) {
+      console.error("[analyze] stage failed", {
+        stage: "db.evaluateAlerts",
+        query: quantData.ticker,
+        error: errorMessage(error),
+      });
+    }
 
     return {
       ok: true,

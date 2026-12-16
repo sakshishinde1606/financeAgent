@@ -1,5 +1,8 @@
-﻿import asyncio
+import asyncio
 from types import SimpleNamespace
+import json
+import math
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -102,6 +105,56 @@ class TestComputeFeatureImportance:
         )
         assert ranking[0] == "RSI"
         assert set(ranking) == {"RSI", "MACD", "BOLLINGER", "ATR", "VOLUME"}
+
+    def test_handles_list_shap_output_and_suppresses_legacy_warning(self, monkeypatch):
+        class ListExplainer:
+            def shap_values(self, frame):
+                warnings.warn(
+                    "LightGBM binary classifier with TreeExplainer shap values output has changed to a list of ndarray",
+                    UserWarning,
+                )
+                class_zero = np.zeros((1, 7))
+                class_one = np.array([[0.4, 2.5, 0.1, 1.5, 0.05, 0.9, 0.3]])
+                return [class_zero, class_one]
+
+        monkeypatch.setattr(main, "lgbm_model", object())
+        monkeypatch.setattr(main, "lgbm_features", list(main.DEFAULT_FEATURE_COLS))
+        monkeypatch.setattr(main, "_get_shap_explainer", lambda: ListExplainer())
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ranking = main.compute_feature_importance(
+                50.0, 0.0, 0.5, 0.02, 0.01, 0.01, 1.0
+            )
+
+        assert ranking == [
+            "MACD",
+            "BB_WIDTH",
+            "VOLATILITY",
+            "RSI",
+            "VOLUME",
+            "BOLLINGER",
+            "ATR",
+        ]
+        assert not any("LightGBM binary classifier" in str(w.message) for w in caught)
+
+    def test_handles_3d_shap_ndarray_positive_class(self, monkeypatch):
+        class ThreeDExplainer:
+            def shap_values(self, frame):
+                values = np.zeros((1, 7, 2))
+                values[0, :, 1] = [0.4, 2.5, 0.1, 1.5, 0.05, 0.9, 0.3]
+                return values
+
+        monkeypatch.setattr(main, "lgbm_model", object())
+        monkeypatch.setattr(main, "lgbm_features", list(main.DEFAULT_FEATURE_COLS))
+        monkeypatch.setattr(main, "_get_shap_explainer", lambda: ThreeDExplainer())
+
+        ranking = main.compute_feature_importance(
+            50.0, 0.0, 0.5, 0.02, 0.01, 0.01, 1.0
+        )
+
+        assert ranking[0] == "MACD"
+        assert "ATR" in ranking
 
 
 class TestComputeAnomalyFlag:
@@ -213,3 +266,96 @@ class TestAnalyzeResponse:
         assert response["ml_signals"]["prob_up"] == 0.61
         assert "finbert_sentiment_score" not in response["ml_signals"]
         assert "lstm_sequence_pattern" not in response["ml_signals"]
+
+
+def _assert_json_finite(value, path="$"):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _assert_json_finite(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _assert_json_finite(item, f"{path}[{index}]")
+    elif isinstance(value, float):
+        assert math.isfinite(value), f"Non-finite float at {path}"
+
+
+class TestAnalyzeEndpointRegression:
+    def test_trailing_nan_row_and_zero_volume_returns_200_without_nan(self, monkeypatch):
+        from fastapi.testclient import TestClient
+
+        def make_df_with_trailing_nan():
+            rows = 120
+            index = pd.date_range("2024-01-01", periods=rows, freq="D")
+            close = np.linspace(100.0, 140.0, rows)
+            df = pd.DataFrame(
+                {
+                    "Open": close,
+                    "High": close + 2.0,
+                    "Low": close - 2.0,
+                    "Close": close,
+                    "Volume": np.zeros(rows),
+                },
+                index=index,
+            )
+            df.loc[df.index[-1], ["Open", "High", "Low", "Close", "Volume"]] = np.nan
+            return df
+
+        class FakeTicker:
+            def __init__(self, ticker):
+                self.ticker = ticker
+
+            def history(self, period="1y"):
+                return make_df_with_trailing_nan()
+
+        monkeypatch.setattr(main.yf, "Ticker", FakeTicker)
+        monkeypatch.setattr(
+            main,
+            "get_macro_regime_telemetry",
+            lambda: {
+                "us_10y_yield": 4.25,
+                "vix_close": 18.5,
+                "dxy": 104.0,
+                "liquidity_regime": "RESTRICTIVE_LIQUIDITY",
+                "volatility_regime": "RISK_ON",
+                "dxy_regime": "STRONG_DOLLAR",
+            },
+        )
+        monkeypatch.setattr(
+            main,
+            "get_options_put_call_ratio",
+            lambda: {"put_call_ratio": 1.0, "options_regime": "NEUTRAL"},
+        )
+
+        client = TestClient(main.app)
+        response = client.post(
+            "/api/v1/analyze", json={"ticker": "NVDA", "news": ""}
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        json.dumps(body, allow_nan=False)
+        _assert_json_finite(body)
+        assert body["live_price"] > 0
+        assert body["ml_signals"]["prob_up"] is not None
+
+
+class TestSanitizeForJson:
+    def test_converts_nonfinite_and_numpy_types(self):
+        payload = {
+            "nan": np.nan,
+            "pos_inf": np.float32(np.inf),
+            "neg_inf": float("-inf"),
+            "array": np.array([1.0, np.nan, np.inf]),
+            "integer": np.int64(3),
+            "flag": np.bool_(True),
+        }
+        result = main.sanitize_for_json(payload)
+        assert result == {
+            "nan": None,
+            "pos_inf": None,
+            "neg_inf": None,
+            "array": [1.0, None, None],
+            "integer": 3,
+            "flag": True,
+        }
+        json.dumps(result, allow_nan=False)
