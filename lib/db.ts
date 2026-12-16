@@ -2,8 +2,20 @@
 import { sql } from "@vercel/postgres";
 
 // ── Create tables if they don't exist ─────────────────────
-// Call this once at app startup or just let it run on first request
-export async function initDb() {
+// Memoized per server process so the DDL runs once, even under concurrent queries.
+let initDbPromise: Promise<void> | null = null;
+
+export function initDb(): Promise<void> {
+  if (!initDbPromise) {
+    initDbPromise = createTables().catch((error) => {
+      initDbPromise = null;
+      throw error;
+    });
+  }
+  return initDbPromise;
+}
+
+async function createTables() {
   await sql`
     CREATE TABLE IF NOT EXISTS score_history (
       id          SERIAL PRIMARY KEY,
@@ -12,7 +24,7 @@ export async function initDb() {
       live_price  REAL    NOT NULL,
       rsi         REAL,
       macd_status TEXT,
-      finbert     REAL,
+      finbert     REAL, -- legacy column name; stores lexicon_sentiment_score
       anomaly     INTEGER DEFAULT 0,
       recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
@@ -77,7 +89,7 @@ export type AlertType =
 export interface ScoreRecord {
   id: number; ticker: string; score: number;
   live_price: number; rsi: number | null;
-  macd_status: string | null; finbert: number | null;
+  macd_status: string | null; finbert: number | null; // legacy name for lexicon sentiment score
   anomaly: number; recorded_at: string;
 }
 
@@ -97,7 +109,7 @@ export interface AlertEvent {
 // ── Score history ──────────────────────────────────────────
 export async function insertScore(data: {
   ticker: string; score: number; live_price: number;
-  rsi?: number; macd_status?: string; finbert?: number; anomaly?: boolean;
+  rsi?: number; macd_status?: string; finbert?: number; anomaly?: boolean; // finbert = legacy name for lexicon sentiment score
 }) {
   await initDb();
   await sql`
@@ -274,8 +286,9 @@ export async function getUnseenEvents(): Promise<AlertEvent[]> {
 
 export async function markEventsSeen(ids: number[]) {
   if (!ids.length) return;
+  const idArray = `{${ids.join(",")}}`;
   await sql`
-    UPDATE alert_events SET seen = 1 WHERE id = ANY(${ids as any})
+    UPDATE alert_events SET seen = 1 WHERE id = ANY(${idArray}::int[])
   `;
 }
 

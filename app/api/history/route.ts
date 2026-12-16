@@ -5,6 +5,7 @@ import { insertScore, getHistory, getAllLatest, pruneOld } from "@/lib/db";
 // ── POST /api/history ─────────────────────────────────────
 // Called automatically after every successful analysis.
 // Body: { ticker, score, live_price, rsi, macd_status, finbert, anomaly }
+// Note: "finbert" is the legacy DB column name for the lexicon sentiment score.
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -27,9 +28,9 @@ export async function POST(req: NextRequest) {
     await pruneOld(90);
 
     return NextResponse.json({ ok: true });
-  } catch (err: any) {
+  } catch (err) {
     console.error("[history] write error:", err);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
   }
 }
 
@@ -55,8 +56,8 @@ export async function GET(req: NextRequest) {
       count: records.length,
       records,
     });
-  } catch (err: any) {
+  } catch (err) {
     console.error("[history] read error:", err);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
   }
 }

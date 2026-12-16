@@ -31,9 +31,8 @@ export interface AnalysisResult {
     volume_conviction: string;
   };
   ml_telemetry: {
-    lstm_sequence_pattern: string;
     feature_importance_ranking: string[];
-    finbert_sentiment_score: number;
+    lexicon_sentiment_score: number;
     anomaly_flag: boolean;
   };
 }

@@ -10,6 +10,7 @@ import {
   BarChart, Bar, XAxis, YAxis, ResponsiveContainer,
   Cell, Tooltip, ReferenceLine
 } from "recharts";
+import type { AnalysisResult } from "@/app/types";
 
 const P = {
   green: "#3ecf8e", red: "#f0524f", amber: "#f0a050",
@@ -26,10 +27,10 @@ interface SectorResult {
     avg_score: number; sentiment: string;
     bullish_count: number; bearish_count: number; neutral_count: number;
     anomaly_count: number; total_analyzed: number;
-    avg_finbert: number; top_pick: string; top_score: number;
+    avg_lexicon_sentiment: number; top_pick: string; top_score: number;
     weakest_pick: string; weakest_score: number;
   };
-  assets: any[];
+  assets: AnalysisResult[];
 }
 
 interface SectorInfo {
@@ -38,7 +39,12 @@ interface SectorInfo {
 }
 
 // ── Custom bar tooltip ──────────────────────────────
-function BarTooltip({ active, payload }: any) {
+interface BarTooltipProps {
+  active?: boolean;
+  payload?: Array<{ payload: AnalysisResult }>;
+}
+
+function BarTooltip({ active, payload }: BarTooltipProps) {
   if (!active || !payload?.length) return null;
   const d = payload[0].payload;
   const color = scoreColor(d.sentiment_score);
@@ -231,9 +237,9 @@ function SectorResult({
           { label: "Alerts",       value: String(summary.anomaly_count),  color: summary.anomaly_count > 0 ? P.red : P.green, sub: "flagged" },
           { label: "Top Pick",     value: summary.top_pick,   color: P.green, sub: `score ${summary.top_score}` },
           { label: "Weakest",      value: summary.weakest_pick, color: P.red, sub: `score ${summary.weakest_score}` },
-          { label: "News Mood",    value: summary.avg_finbert > 0.1 ? "Positive" : summary.avg_finbert < -0.1 ? "Negative" : "Mixed",
-            color: summary.avg_finbert > 0.1 ? P.green : summary.avg_finbert < -0.1 ? P.red : P.amber,
-            sub: summary.avg_finbert.toFixed(3) },
+          { label: "News Mood",    value: summary.avg_lexicon_sentiment > 0.1 ? "Positive" : summary.avg_lexicon_sentiment < -0.1 ? "Negative" : "Mixed",
+            color: summary.avg_lexicon_sentiment > 0.1 ? P.green : summary.avg_lexicon_sentiment < -0.1 ? P.red : P.amber,
+            sub: summary.avg_lexicon_sentiment.toFixed(3) },
         ].map(({ label, value, color: c, sub }) => (
           <div key={label} style={{
             background: "rgba(255,255,255,0.025)",
@@ -378,8 +384,8 @@ function SectorResult({
                   },
                   {
                     label: "News",
-                    value: ml.finbert_sentiment_score > 0.15 ? "Positive" : ml.finbert_sentiment_score < -0.15 ? "Negative" : "Mixed",
-                    color: ml.finbert_sentiment_score > 0.15 ? P.green : ml.finbert_sentiment_score < -0.15 ? P.red : P.amber
+                    value: ml.lexicon_sentiment_score > 0.15 ? "Positive" : ml.lexicon_sentiment_score < -0.15 ? "Negative" : "Mixed",
+                    color: ml.lexicon_sentiment_score > 0.15 ? P.green : ml.lexicon_sentiment_score < -0.15 ? P.red : P.amber
                   },
                   {
                     label: "Volatility",
@@ -410,7 +416,7 @@ function SectorResult({
                     marginTop: 4,
                     display: "-webkit-box",
                     WebkitLineClamp: 2,
-                    WebkitBoxOrient: "vertical" as any,
+                    WebkitBoxOrient: "vertical" as React.CSSProperties["WebkitBoxOrient"],
                     overflow: "hidden"
                   }}>
                     {asset.key_findings[0]}
@@ -454,8 +460,8 @@ export default function SectorDashboard({ onClose }: { onClose?: () => void }) {
       const json = await res.json();
       if (json.error) { setError(json.error); setLoadingId(null); return; }
       setResult(json);
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoadingId(null);
     }

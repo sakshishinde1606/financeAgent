@@ -106,8 +106,8 @@ function AssetCard({
   const ml    = result.ml_telemetry;
   const mac   = result.macro_telemetry;
 
-  const newsLabel = ml.finbert_sentiment_score > 0.2 ? "Positive"
-    : ml.finbert_sentiment_score < -0.2 ? "Negative" : "Neutral";
+  const newsLabel = ml.lexicon_sentiment_score > 0.2 ? "Positive"
+    : ml.lexicon_sentiment_score < -0.2 ? "Negative" : "Neutral";
 
   return (
     <motion.div
@@ -238,11 +238,7 @@ function AssetCard({
         {/* Signals */}
         <div>
           <SLabel>Signals</SLabel>
-          <MetRow label="News Sentiment" value={newsLabel} color={finColor(ml.finbert_sentiment_score)} />
-          <MetRow label="Price Pattern"
-            value={ml.lstm_sequence_pattern.replace(/_/g, " ").toLowerCase().replace(/^\w/, c => c.toUpperCase())}
-            color={ml.lstm_sequence_pattern.includes("BULLISH") ? P.green : ml.lstm_sequence_pattern.includes("BEARISH") ? P.red : P.dim}
-          />
+          <MetRow label="News Sentiment" value={newsLabel} color={finColor(ml.lexicon_sentiment_score)} />
           <MetRow label="Unusual Activity"
             value={ml.anomaly_flag ? "Detected" : "None"}
             color={ml.anomaly_flag ? P.red : P.green}
@@ -522,9 +518,9 @@ export default function PortfolioView({
               label="News Sentiment"
               items={sorted.map(r => ({
                 ticker: r.ticker,
-                value: Math.abs(r.ml_telemetry.finbert_sentiment_score) * 100,
-                color: r.ml_telemetry.finbert_sentiment_score >= 0 ? P.green : P.red,
-                display: r.ml_telemetry.finbert_sentiment_score > 0 ? `+${r.ml_telemetry.finbert_sentiment_score.toFixed(2)}` : r.ml_telemetry.finbert_sentiment_score.toFixed(2)
+                value: Math.abs(r.ml_telemetry.lexicon_sentiment_score) * 100,
+                color: r.ml_telemetry.lexicon_sentiment_score >= 0 ? P.green : P.red,
+                display: r.ml_telemetry.lexicon_sentiment_score > 0 ? `+${r.ml_telemetry.lexicon_sentiment_score.toFixed(2)}` : r.ml_telemetry.lexicon_sentiment_score.toFixed(2)
               }))}
             />
           </div>

@@ -111,7 +111,16 @@ function TickerAlerts({ ticker, onRemoveTicker }: { ticker: string; onRemoveTick
     setAlerts(j.alerts || []);
   }, [ticker]);
 
-  useEffect(() => { loadAlerts(); }, [loadAlerts]);
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      const res = await fetch(`/api/watchlist?action=alerts&ticker=${ticker}`);
+      const j = await res.json();
+      if (!cancelled) setAlerts(j.alerts || []);
+    };
+    void run();
+    return () => { cancelled = true; };
+  }, [ticker]);
 
   const addAlert = async () => {
     const opt = ALERT_OPTIONS.find(o => o.type === selType)!;
@@ -362,11 +371,23 @@ export default function WatchlistPanel({ onClose }: { onClose?: () => void }) {
   }, []);
 
   useEffect(() => {
-    load();
+    let cancelled = false;
+    const run = async () => {
+      const [wRes, eRes] = await Promise.all([
+        fetch("/api/watchlist"),
+        fetch("/api/watchlist?action=all_events"),
+      ]);
+      const [wJson, eJson] = await Promise.all([wRes.json(), eRes.json()]);
+      if (cancelled) return;
+      setWatchlist(wJson.watchlist || []);
+      setEvents(eJson.events || []);
+      setUnseenCount((eJson.events || []).filter((e: AlertEvent) => !e.seen).length);
+    };
+    void run();
     // Poll for new events every 30s while panel is open
-    const interval = setInterval(load, 30000);
-    return () => clearInterval(interval);
-  }, [load]);
+    const interval = setInterval(() => { void run(); }, 30000);
+    return () => { cancelled = true; clearInterval(interval); };
+  }, []);
 
   const addTicker = async () => {
     if (!addInput.trim()) return;
@@ -462,11 +483,11 @@ export default function WatchlistPanel({ onClose }: { onClose?: () => void }) {
         borderBottom: "1px solid rgba(255,255,255,0.06)",
         flexShrink: 0
       }}>
-        {[
-          { id: "alerts", label: "Alerts" },
-          { id: "events", label: `Fired${unseenCount > 0 ? ` (${unseenCount})` : ""}` },
-        ].map(t => (
-          <button key={t.id} onClick={() => setTab(t.id as any)}
+        {([
+          { id: "alerts" as const, label: "Alerts" },
+          { id: "events" as const, label: `Fired${unseenCount > 0 ? ` (${unseenCount})` : ""}` },
+        ] as const).map(t => (
+          <button key={t.id} onClick={() => setTab(t.id)}
             style={{
               flex: 1, padding: "10px", cursor: "pointer",
               background: "none", border: "none",
@@ -552,7 +573,7 @@ export default function WatchlistPanel({ onClose }: { onClose?: () => void }) {
                   No alerts fired yet
                 </p>
                 <p style={{ fontFamily: "'Instrument Sans', sans-serif", fontSize: 12, color: P.faint, opacity: 0.7, marginTop: 6 }}>
-                  Set up alerts in the Alerts tab and they'll appear here when triggered
+                  Set up alerts in the Alerts tab and they&apos;ll appear here when triggered
                 </p>
               </div>
             )}

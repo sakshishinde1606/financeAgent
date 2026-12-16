@@ -69,7 +69,7 @@ function ScoreRing({ score }: { score: number }) {
 function Spark({ score }: { score: number }) {
   const color = scoreColor(score);
   const data = Array.from({length: 12}, (_, i) => ({
-    v: Math.max(5, Math.min(95, score + Math.sin(i*0.9)*10 + (Math.random()-0.5)*8))
+    v: Math.max(5, Math.min(95, score + Math.sin(i*0.9)*10 + Math.sin(i*1.7 + score)*4))
   }));
   data[data.length-1].v = score;
   return (
@@ -262,9 +262,8 @@ async function fetchAnalysis(query: string): Promise<AnalysisResult> {
       average_true_range:0,volatility_profile:"UNKNOWN",volume_conviction:"UNKNOWN"
     },
     ml_telemetry: raw.ml_telemetry || {
-      lstm_sequence_pattern:"UNKNOWN",
       feature_importance_ranking:[],
-      finbert_sentiment_score:0,
+      lexicon_sentiment_score:0,
       anomaly_flag:false
     },
   };
@@ -291,7 +290,7 @@ export default function Home() {
       await delay(900); setStep(2);
       const [r] = await Promise.all([p, delay(500)]);
       setData(r); setView("dashboard");
-    } catch(e:any) { alert(e.message); setView("search"); }
+    } catch(e) { alert(e instanceof Error ? e.message : String(e)); setView("search"); }
   };
 
   const addToPortfolio = useCallback(async (q: string) => {
@@ -300,7 +299,7 @@ export default function Home() {
     try {
       const r = await fetchAnalysis(q);
       setPortfolio(p=>[...p.filter(x=>x.ticker!==r.ticker),r]);
-    } catch(e:any) { alert(`Failed: ${e.message}`); }
+    } catch(e) { alert(`Failed: ${e instanceof Error ? e.message : String(e)}`); }
     finally { setBusy(b=>{const n=new Set(b);n.delete(k);return n;}); }
   },[]);
 
@@ -439,7 +438,7 @@ export default function Home() {
                 lineHeight:1.06,letterSpacing:"-0.03em",
                 color:P.text,marginBottom:16
               }}>
-                What's really
+                What&apos;s really
                 <br/>
                 <span style={{color:P.faint}}>happening with</span>
                 <br/>
@@ -501,8 +500,8 @@ export default function Home() {
                     background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.08)",
                     color:P.dim,transition:"all 0.18s"
                   }}
-                  onMouseEnter={e=>{(e.target as any).style.color=P.blue;(e.target as any).style.borderColor="rgba(91,141,238,0.3)"}}
-                  onMouseLeave={e=>{(e.target as any).style.color=P.dim;(e.target as any).style.borderColor="rgba(255,255,255,0.08)"}}>
+                  onMouseEnter={e=>{e.currentTarget.style.color=P.blue;e.currentTarget.style.borderColor="rgba(91,141,238,0.3)"}}
+                  onMouseLeave={e=>{e.currentTarget.style.color=P.dim;e.currentTarget.style.borderColor="rgba(255,255,255,0.08)"}}>
                     {s}
                   </button>
                 ))}
@@ -533,7 +532,7 @@ export default function Home() {
                     <p style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:10,color:P.blue,
                       letterSpacing:"0.14em",marginBottom:5}}>ANALYZING</p>
                     <p style={{fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:16,color:P.text}}>
-                      "{query}"
+                      &quot;{query}&quot;
                     </p>
                   </div>
                   <Loader2 className="spin" style={{width:20,height:20,color:P.blue}}/>
@@ -574,10 +573,10 @@ export default function Home() {
             const ml = d.ml_telemetry;
 
             // News sentiment label (plain language, no jargon)
-            const newsLabel = ml.finbert_sentiment_score > 0.25 ? "Very Positive"
-              : ml.finbert_sentiment_score > 0.1 ? "Slightly Positive"
-              : ml.finbert_sentiment_score < -0.25 ? "Very Negative"
-              : ml.finbert_sentiment_score < -0.1 ? "Slightly Negative"
+            const newsLabel = ml.lexicon_sentiment_score > 0.25 ? "Very Positive"
+              : ml.lexicon_sentiment_score > 0.1 ? "Slightly Positive"
+              : ml.lexicon_sentiment_score < -0.25 ? "Very Negative"
+              : ml.lexicon_sentiment_score < -0.1 ? "Slightly Negative"
               : "Neutral";
 
             return (
@@ -724,17 +723,17 @@ export default function Home() {
                               News Sentiment
                             </span>
                             <span style={{fontFamily:"'Syne',sans-serif",fontWeight:700,fontSize:13,
-                              color:finColor(ml.finbert_sentiment_score)}}>
+                              color:finColor(ml.lexicon_sentiment_score)}}>
                               {newsLabel}
                             </span>
                           </div>
                           {/* Visual bar */}
                           <div style={{height:4,background:"rgba(255,255,255,0.05)",borderRadius:2,overflow:"hidden"}}>
                             <motion.div initial={{width:0}}
-                              animate={{width:`${((ml.finbert_sentiment_score+1)/2)*100}%`}}
+                              animate={{width:`${((ml.lexicon_sentiment_score+1)/2)*100}%`}}
                               transition={{duration:1}}
                               style={{height:"100%",borderRadius:2,
-                                background:finColor(ml.finbert_sentiment_score)}}/>
+                                background:finColor(ml.lexicon_sentiment_score)}}/>
                           </div>
                         </div>
 
@@ -765,7 +764,7 @@ export default function Home() {
                             background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.06)"}}>
                             <p style={{fontFamily:"'Instrument Sans',sans-serif",fontSize:13,
                               color:P.dim,marginBottom:10}}>
-                              What's driving the score most:
+                              What&apos;s driving the score most:
                             </p>
                             <div style={{display:"flex",flexDirection:"column",gap:7}}>
                               {ml.feature_importance_ranking.slice(0,4).map((f,i)=>{
@@ -773,7 +772,7 @@ export default function Home() {
                                   RSI:"Price Momentum",MACD:"Trend Direction",
                                   BOLLINGER:"Band Position",BB_WIDTH:"Volatility Width",
                                   ATR:"Daily Range Size",VOLUME:"Trade Volume",
-                                  VOLATILITY:"Price Volatility",FINBERT_SENTIMENT:"News Sentiment",
+                                  VOLATILITY:"Price Volatility",LEXICON_SENTIMENT:"News Sentiment",
                                   VIX:"Market Fear"
                                 };
                                 const barW = [100,75,55,38][i];
@@ -858,8 +857,8 @@ export default function Home() {
                           </p>
                           <p style={{fontFamily:"'Instrument Sans',sans-serif",
                             fontSize:13,lineHeight:1.65,color:"rgba(240,82,79,0.65)"}}>
-                            Today's price and volume movement falls outside the normal historical range.
-                            This doesn't mean sell — but do double-check your position sizing.
+                            Today&apos;s price and volume movement falls outside the normal historical range.
+                            This doesn&apos;t mean sell — but do double-check your position sizing.
                           </p>
                         </div>
                       </motion.div>
@@ -970,4 +969,4 @@ export default function Home() {
 </AnimatePresence>
     </main>
   );
-} 
+}

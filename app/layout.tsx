@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "AlphaQuant — Financial Intelligence",
-  description: "Real-time ML-powered market analysis. FinBERT, Isolation Forest, LightGBM.",
+  description: "Real-time market analysis with LightGBM, Isolation Forest, and keyword-lexicon news sentiment.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

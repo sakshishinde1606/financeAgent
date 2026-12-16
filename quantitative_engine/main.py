@@ -1,5 +1,4 @@
 import os
-os.environ["HF_HOME"] = "D:/huggingface_cache"
 import joblib
 import numpy as np
 
@@ -9,7 +8,6 @@ from pydantic import BaseModel
 import yfinance as yf
 import pandas as pd
 import time
-import threading
 from datetime import datetime, timezone
 
 from ta.momentum import RSIIndicator
@@ -33,8 +31,9 @@ app = FastAPI(
 )
 # --- CORS ---
 ALLOWED_ORIGINS = [
-    "http://localhost:3000",
-    "https://yourfrontend.vercel.app"
+    origin.strip()
+    for origin in os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
+    if origin.strip()
 ]
 app.add_middleware(
     CORSMiddleware,
@@ -97,14 +96,6 @@ def get_options_put_call_ratio() -> dict:
         print(f"[Options] Put/call fetch failed: {e}")
 
     return fallback
-# --- FinBERT singleton ---
-_finbert = None
-_finbert_lock = threading.Lock()
-
-
-
-lstm_model = None
-print("[LSTM] Disabled on free tier.")
 # =============================================================================
 # REQUEST SCHEMA
 # =============================================================================
@@ -132,32 +123,12 @@ class AnalyzeRequest(BaseModel):
 
 
 # =============================================================================
-# FINBERT ENGINE
+# NEWS SENTIMENT (KEYWORD LEXICON)
 # =============================================================================
 
-def get_finbert():
+def compute_lexicon_sentiment(news_text: str) -> float:
     """
-    Loads ProsusAI/finbert once at first call and reuses the instance.
-    Thread-safe via double-checked locking.
-    ~400MB download on first run, cached by HuggingFace locally after that.
-    """
-    global _finbert
-    if _finbert is None:
-        with _finbert_lock:
-            if _finbert is None:
-                print("[FinBERT] Loading model — this takes ~10s on first run...")
-                _finbert = pipeline(
-                    "text-classification",
-                    model="ProsusAI/finbert",
-                    top_k=None
-                )
-                print("[FinBERT] Model ready.")
-    return _finbert
-
-
-def compute_finbert_score(news_text: str) -> float:
-    """
-    Lightweight fallback — keyword-based sentiment when FinBERT unavailable.
+    Keyword-lexicon sentiment over the provided news text.
     Returns -1.0 to +1.0
     """
     if not news_text or not news_text.strip():
@@ -259,10 +230,10 @@ def calculate_composite_score(
     macd_signal: str,
     bb_position: str,
     macro: dict,
-    finbert_score: float,
+    lexicon_score: float,
     options_data: dict
 ) -> int:
-    weights = {"rsi": 0.20, "macd": 0.20, "bb": 0.15, "finbert": 0.20, "macro": 0.10, "options": 0.15}
+    weights = {"rsi": 0.20, "macd": 0.20, "bb": 0.15, "lexicon": 0.20, "macro": 0.10, "options": 0.15}
 
     if rsi <= 30:
         rsi_score = 1.0
@@ -273,7 +244,7 @@ def calculate_composite_score(
 
     macd_score = 1.0 if macd_signal == "BULLISH" else (-1.0 if macd_signal == "BEARISH" else 0.0)
     bb_score = 1.0 if bb_position == "OVERSOLD" else (-1.0 if bb_position == "OVERBOUGHT" else 0.0)
-    finbert_clamped = max(min(float(finbert_score), 1.0), -1.0)
+    lexicon_clamped = max(min(float(lexicon_score), 1.0), -1.0)
 
     # DXY: strong dollar is bearish for commodities and emerging markets
     dxy_regime = macro.get("dxy_regime", "NEUTRAL")
@@ -291,7 +262,7 @@ def calculate_composite_score(
         rsi_score * weights["rsi"]
         + macd_score * weights["macd"]
         + bb_score * weights["bb"]
-        + finbert_clamped * weights["finbert"]
+        + lexicon_clamped * weights["lexicon"]
         + macro_score * weights["macro"]
         + options_score * weights["options"]
     )
@@ -343,9 +314,6 @@ def compute_anomaly_flag(df: pd.DataFrame) -> bool:
         print(f"[IsolationForest] Inference failed: {e}")
         return False
 
-
-def compute_lstm_pattern(df: pd.DataFrame) -> str:
-    return "NEUTRAL_CONTINUATION"
 
 def compute_feature_importance(
     rsi: float,
@@ -562,7 +530,7 @@ async def analyze_asset(body: AnalyzeRequest):
         atr_pct = atr_val / live_price if live_price > 0 else 0.0
 
         # --- ML layer ---
-        finbert_score = compute_finbert_score(news_context)
+        lexicon_score = compute_lexicon_sentiment(news_context)
         anomaly_flag = compute_anomaly_flag(df)
         feature_ranking = compute_feature_importance(
             rsi_val, macd_diff, bb_position, bb_width,
@@ -570,7 +538,7 @@ async def analyze_asset(body: AnalyzeRequest):
         )
 
         score = calculate_composite_score(
-            rsi_val, macd_status, bollinger_zone, macro, finbert_score, options_data
+            rsi_val, macd_status, bollinger_zone, macro, lexicon_score, options_data
         )
 
         return {
@@ -596,8 +564,7 @@ async def analyze_asset(body: AnalyzeRequest):
                 "avg_20d_volume": volume["avg_20d"]
             },
             "ml_signals": {
-                "finbert_sentiment_score": finbert_score,
-                "lstm_sequence_pattern": compute_lstm_pattern(df),
+                "lexicon_sentiment_score": lexicon_score,
                 "feature_importance_ranking": feature_ranking,
                 "anomaly_flag": anomaly_flag
             }

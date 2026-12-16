@@ -16,7 +16,7 @@ interface ScoreRecord {
   live_price: number;
   rsi: number | null;
   macd_status: string | null;
-  finbert: number | null;
+  finbert: number | null; // legacy DB column name for lexicon sentiment score
   anomaly: number;
   recorded_at: string;
 }
@@ -43,7 +43,19 @@ function fmtFull(iso: string): string {
 }
 
 // ─── Custom tooltip ───────────────────────────
-function ChartTooltip({ active, payload }: any) {
+interface ChartTooltipProps {
+  active?: boolean;
+  payload?: Array<{ payload: ScoreRecord }>;
+}
+
+interface ScoreDotProps {
+  key?: React.Key | null;
+  payload?: ScoreRecord;
+  cx?: number;
+  cy?: number;
+}
+
+function ChartTooltip({ active, payload }: ChartTooltipProps) {
   if (!active || !payload?.length) return null;
   const d: ScoreRecord = payload[0].payload;
   const color = scoreColor(d.score);
@@ -105,7 +117,22 @@ export default function ScoreChart({ ticker, currentScore, onClose }: ScoreChart
     }
   }, [ticker, days]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      try {
+        const res = await fetch(`/api/history?ticker=${encodeURIComponent(ticker)}&days=${days}`);
+        const json = await res.json();
+        if (!cancelled) setRecords(json.records || []);
+      } catch {
+        if (!cancelled) setRecords([]);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+    void run();
+    return () => { cancelled = true; };
+  }, [ticker, days]);
 
   const color = scoreColor(currentScore);
 
@@ -270,9 +297,9 @@ export default function ScoreChart({ ticker, currentScore, onClose }: ScoreChart
                 type="monotone" dataKey="score"
                 stroke={color} strokeWidth={2.5}
                 fill={`url(#hg-${ticker})`}
-                dot={(props: any) => {
-                  const r = props.payload as ScoreRecord;
-                  if (r.anomaly !== 1) return <g key={props.key} />;
+                dot={(props: ScoreDotProps) => {
+                  const r = props.payload;
+                  if (!r || r.anomaly !== 1) return <g key={props.key} />;
                   return (
                     <circle key={props.key}
                       cx={props.cx} cy={props.cy} r={4}
