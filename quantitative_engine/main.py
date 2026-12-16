@@ -1,5 +1,7 @@
 import os
 os.environ["HF_HOME"] = "D:/huggingface_cache"
+import joblib
+import numpy as np
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,10 +15,22 @@ from datetime import datetime, timezone
 from ta.momentum import RSIIndicator
 from ta.trend import MACD
 from ta.volatility import BollingerBands, AverageTrueRange
-from transformers import pipeline
 
-app = FastAPI(title="AlphaQuant Advanced Macro Engine", version="3.0.0")
+from contextlib import asynccontextmanager
+import asyncio
 
+# Replace the lifespan function with this simple version
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print("[Startup] Engine ready.")
+    yield
+    # Runs on shutdown — nothing to clean up
+
+app = FastAPI(
+    title="AlphaQuant Advanced Macro Engine",
+    version="3.0.0",
+    lifespan=lifespan
+)
 # --- CORS ---
 ALLOWED_ORIGINS = [
     "http://localhost:3000",
@@ -87,46 +101,13 @@ def get_options_put_call_ratio() -> dict:
 _finbert = None
 _finbert_lock = threading.Lock()
 
-import torch
-import torch.nn as nn
 
-class LSTMClassifier(nn.Module):
-    def __init__(self, input_size=4, hidden_size=64, num_layers=2, num_classes=5):
-        super().__init__()
-        self.lstm = nn.LSTM(
-            input_size, hidden_size, num_layers,
-            batch_first=True, dropout=0.2
-        )
-        self.fc = nn.Linear(hidden_size, num_classes)
 
-    def forward(self, x):
-        out, _ = self.lstm(x)
-        return self.fc(out[:, -1, :])
-
-LSTM_SEQUENCE_LENGTH = 20
-LSTM_PATTERN_LABELS = {
-    0: "BEARISH_BREAKDOWN",
-    1: "BEARISH_CONSOLIDATION",
-    2: "NEUTRAL_CONTINUATION",
-    3: "BULLISH_CONSOLIDATION",
-    4: "BULLISH_BREAKOUT"
-}
-
-try:
-    lstm_model = LSTMClassifier()
-    lstm_model.load_state_dict(torch.load("lstm_model.pth", map_location="cpu"))
-    lstm_model.eval()
-    lstm_scaler = joblib.load("lstm_scaler.pkl")
-    print("[LSTM] Model loaded successfully.")
-except Exception as e:
-    print(f"[LSTM] Model not found — run train_lstm.py first. {e}")
-    lstm_model = None
-    lstm_scaler = None
+lstm_model = None
+print("[LSTM] Disabled on free tier.")
 # =============================================================================
 # REQUEST SCHEMA
 # =============================================================================
-import joblib
-import numpy as np
 
 # Load LightGBM at startup
 try:
@@ -176,44 +157,33 @@ def get_finbert():
 
 def compute_finbert_score(news_text: str) -> float:
     """
-    Runs FinBERT on the news context string.
-    Returns a float from -1.0 (very negative) to +1.0 (very positive).
-    Chunks input to stay within FinBERT's 512 token limit (~400 chars per chunk).
-    Falls back to 0.0 on any failure.
+    Lightweight fallback — keyword-based sentiment when FinBERT unavailable.
+    Returns -1.0 to +1.0
     """
     if not news_text or not news_text.strip():
         return 0.0
 
-    try:
-        finbert = get_finbert()
-        chunks = [
-            news_text[i:i + 400]
-            for i in range(0, min(len(news_text), 2000), 400)
-        ]
+    text = news_text.lower()
 
-        chunk_scores = []
-        for chunk in chunks:
-            if not chunk.strip():
-                continue
-            results = finbert(chunk)[0]
-            score_map = {r["label"].lower(): r["score"] for r in results}
-            scalar = (
-                score_map.get("positive", 0.0) * 1.0
-                + score_map.get("neutral", 0.0) * 0.0
-                + score_map.get("negative", 0.0) * -1.0
-            )
-            chunk_scores.append(scalar)
+    positive_words = [
+        "surge", "rally", "gain", "growth", "beat", "strong", "bullish",
+        "upgrade", "record", "profit", "revenue", "outperform", "buy",
+        "positive", "rise", "boost", "high", "up", "soar", "jump"
+    ]
+    negative_words = [
+        "fall", "drop", "decline", "loss", "miss", "weak", "bearish",
+        "downgrade", "sell", "negative", "crash", "low", "down", "plunge",
+        "cut", "risk", "concern", "fear", "recession", "layoff"
+    ]
 
-        if not chunk_scores:
-            return 0.0
+    pos = sum(1 for w in positive_words if w in text)
+    neg = sum(1 for w in negative_words if w in text)
+    total = pos + neg
 
-        return round(sum(chunk_scores) / len(chunk_scores), 4)
-
-    except Exception as e:
-        print(f"[FinBERT] Inference failed: {e}")
+    if total == 0:
         return 0.0
 
-
+    return round((pos - neg) / total, 4)
 # =============================================================================
 # MACRO ENGINE
 # =============================================================================
@@ -375,43 +345,7 @@ def compute_anomaly_flag(df: pd.DataFrame) -> bool:
 
 
 def compute_lstm_pattern(df: pd.DataFrame) -> str:
-    """
-    LSTM sequence classifier on last 20 candles of OHLCV data.
-    Returns one of 5 pattern labels based on trained sequence recognition.
-    Falls back to NEUTRAL_CONTINUATION if model not loaded.
-    """
-    if lstm_model is None or lstm_scaler is None:
-        return "NEUTRAL_CONTINUATION"
-
-    try:
-        df = df.copy()
-        df["ret"] = df["close"].pct_change()
-        df["hl_range"] = (df["high"] - df["low"]) / df["close"]
-        df["co_range"] = (df["close"] - df["open"]) / df["open"]
-        df["vol_ratio"] = df["volume"] / df["volume"].rolling(20).mean()
-
-        feature_cols = ["ret", "hl_range", "co_range", "vol_ratio"]
-        df = df[feature_cols].dropna()
-
-        if len(df) < LSTM_SEQUENCE_LENGTH:
-            return "NEUTRAL_CONTINUATION"
-
-        # Take last 20 candles
-        sequence = df[feature_cols].iloc[-LSTM_SEQUENCE_LENGTH:].values
-
-        # Scale using training scaler
-        scaled = lstm_scaler.transform(sequence)
-        tensor = torch.FloatTensor(scaled).unsqueeze(0)  # shape: (1, 20, 4)
-
-        with torch.no_grad():
-            output = lstm_model(tensor)
-            predicted_class = int(torch.argmax(output, dim=1).item())
-
-        return LSTM_PATTERN_LABELS.get(predicted_class, "NEUTRAL_CONTINUATION")
-
-    except Exception as e:
-        print(f"[LSTM] Inference failed: {e}")
-        return "NEUTRAL_CONTINUATION"
+    return "NEUTRAL_CONTINUATION"
 
 def compute_feature_importance(
     rsi: float,
@@ -673,3 +607,4 @@ async def analyze_asset(body: AnalyzeRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Engine failure: {str(e)}")
+    

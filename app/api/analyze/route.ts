@@ -241,7 +241,7 @@ async function fetchQuantData(assetTicker: string, newsContext: string): Promise
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ticker: assetTicker, news: newsContext }),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(30000),
     });
 
     if (!response.ok) {
