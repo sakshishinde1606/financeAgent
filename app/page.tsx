@@ -6,12 +6,13 @@ import WatchlistPanel, { WatchlistBell } from "./WatchlistPanel";
 import {
   Search, Loader2, CheckCircle2, Circle,
   AlertTriangle, LayoutGrid, RefreshCw, X,
-  TrendingUp, TrendingDown, Minus, ArrowRight, BarChart3
+  TrendingUp, TrendingDown, Minus, ArrowRight, BarChart3, Activity
 } from "lucide-react";
 import { AreaChart, Area, ResponsiveContainer, YAxis } from "recharts";
 import { AnalysisResult } from "./types";
 import PortfolioView from "./PortfolioView";
 import SectorDashboard from "./SectorDashboard";
+import PerformanceView from "./PerformanceView";
 // ─── Palette ────────────────────────────────
 const P = {
   green: "#3ecf8e",
@@ -272,7 +273,7 @@ async function fetchAnalysis(query: string): Promise<AnalysisResult> {
 
 // ─── Main ─────────────────────────────────────
 export default function Home() {
-  const [view, setView] = useState<"search"|"loading"|"dashboard"|"portfolio"|"sector">("search");
+  const [view, setView] = useState<"search"|"loading"|"dashboard"|"portfolio"|"sector"|"performance">("search");
   const [query, setQuery] = useState("");
   const [step, setStep] = useState(0);
   const [data, setData] = useState<AnalysisResult|null>(null);
@@ -395,6 +396,20 @@ export default function Home() {
   }}>
   <BarChart3 style={{ width: 14, height: 14 }} />
   Sectors
+</button>
+            <button
+  onClick={() => setView(v => v === "performance" ? (data ? "dashboard" : "search") : "performance")}
+  style={{
+    display: "flex", alignItems: "center", gap: 7,
+    padding: "7px 14px", borderRadius: 10, cursor: "pointer",
+    fontFamily: "'Syne', sans-serif", fontWeight: 700, fontSize: 12,
+    background: view === "performance" ? "rgba(240,160,80,0.12)" : "rgba(255,255,255,0.04)",
+    border: `1px solid ${view === "performance" ? "rgba(240,160,80,0.3)" : "rgba(255,255,255,0.07)"}`,
+    color: view === "performance" ? P.amber : P.dim,
+    transition: "all 0.2s"
+  }}>
+  <Activity style={{ width: 14, height: 14 }} />
+  Performance
 </button>
             {(view==="dashboard"||view==="portfolio") && (
               <button onClick={reset} style={{
@@ -927,6 +942,12 @@ export default function Home() {
             </motion.div>
           )}
 
+
+          {view==="performance" && (
+            <motion.div key="performance" initial={{opacity:0,y:12}} animate={{opacity:1,y:0}} exit={{opacity:0,y:-12}} style={{width:"100%"}}>
+              <PerformanceView />
+            </motion.div>
+          )}
         </AnimatePresence>
       </div>
 

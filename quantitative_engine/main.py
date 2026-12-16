@@ -18,6 +18,11 @@ from ta.momentum import RSIIndicator
 from ta.trend import MACD
 from ta.volatility import BollingerBands, AverageTrueRange
 
+try:
+    from . import backtest as backtest_engine
+except ImportError:
+    import backtest as backtest_engine
+
 from contextlib import asynccontextmanager
 import asyncio
 
@@ -168,6 +173,14 @@ anomaly_metrics = _load_json(MODELS_DIR / "isolation_forest_metrics.json")
 class AnalyzeRequest(BaseModel):
     ticker: str
     news: str = ""
+
+
+class BacktestRequest(BaseModel):
+    ticker: str = "SPY"
+    start_date: str = "2018-01-01"
+    end_date: str | None = None
+    upper_threshold: float = 60.0
+    cost_bps: float = 10.0
 
 
 # =============================================================================
@@ -734,4 +747,20 @@ async def analyze_asset(body: AnalyzeRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Engine failure: {str(e)}")
-    
+
+
+@app.post("/api/v1/backtest")
+async def backtest_asset(body: BacktestRequest):
+    """Run a technical-only walk-forward backtest for a ticker and date range."""
+    try:
+        return backtest_engine.run_backtest(
+            ticker=body.ticker,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            upper_threshold=body.upper_threshold,
+            cost_bps=body.cost_bps,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Backtest data fetch failed: {str(e)}")
