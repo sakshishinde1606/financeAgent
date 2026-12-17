@@ -41,6 +41,18 @@ function jsonSafe(value: unknown): unknown {
   return String(value);
 }
 
+function round2(value: number): number {
+  return (Math.sign(value) * Math.round((Math.abs(value) + Number.EPSILON) * 100)) / 100;
+}
+
+function roundMetric(value: number | null): number | null {
+  return value === null || !Number.isFinite(value) ? null : round2(value);
+}
+
+function fractionToPct(value: number | null): number | null {
+  return value === null || !Number.isFinite(value) ? null : round2(value * 100);
+}
+
 const tickerSchema = z.string().trim().min(1, "ticker is required").max(80);
 const dateSchema = z
   .string()
@@ -99,7 +111,7 @@ async function getQuoteAndIndicators(tickerInput: string): Promise<ToolResult> {
     bollinger_zone: data.metrics.bollinger_zone,
     average_true_range: data.metrics.average_true_range,
     composite_score: data.composite_sentiment_score,
-    prob_up: data.ml_telemetry.prob_up,
+    prob_up_pct: fractionToPct(data.ml_telemetry.prob_up),
     top_shap_features: data.ml_telemetry.feature_importance_ranking.slice(0, 5),
     anomaly_flag: data.ml_telemetry.anomaly_flag,
   };
@@ -108,7 +120,7 @@ async function getQuoteAndIndicators(tickerInput: string): Promise<ToolResult> {
 export const AGENT_TOOLS: AgentTool[] = [
   {
     name: "get_quote_and_indicators",
-    description: "Resolve a ticker symbol or company name and return the latest price, RSI, MACD status, Bollinger zone, ATR, composite score, probability-up, top SHAP features and anomaly flag.",
+    description: "Resolve a ticker symbol or company name and return the latest price, RSI, MACD status, Bollinger zone, ATR, composite score, probability-up percentage, top SHAP features and anomaly flag.",
     parameters: {
       type: "object",
       properties: {
@@ -175,6 +187,8 @@ export const AGENT_TOOLS: AgentTool[] = [
       const outcome = await runBacktest({ ticker: resolved.ticker, start_date: parsed.start, end_date: parsed.end ?? null });
       if (!outcome.ok) return { ok: false, ticker: resolved.ticker, error: outcome.error };
       const data = outcome.data;
+      const strategy = data.metrics.strategy;
+      const buyHold = data.metrics.buy_and_hold;
       return {
         ok: true,
         ticker: data.ticker,
@@ -183,7 +197,16 @@ export const AGENT_TOOLS: AgentTool[] = [
         evaluation_start: data.evaluation_start,
         evaluation_end: data.evaluation_end,
         bars: data.bars,
-        metrics: { strategy: data.metrics.strategy, buy_and_hold: data.metrics.buy_and_hold },
+        metrics: {
+          strategy_total_return_pct: fractionToPct(strategy.total_return),
+          strategy_cagr_pct: fractionToPct(strategy.cagr),
+          buy_hold_total_return_pct: fractionToPct(buyHold.total_return),
+          buy_hold_cagr_pct: fractionToPct(buyHold.cagr),
+          max_drawdown_pct: fractionToPct(strategy.max_drawdown),
+          win_rate_pct: fractionToPct(strategy.win_rate),
+          sharpe: roundMetric(strategy.sharpe),
+          n_trades: strategy.number_of_trades,
+        },
         disclaimer: data.disclaimer,
       };
     },

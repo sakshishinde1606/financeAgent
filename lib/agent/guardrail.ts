@@ -10,15 +10,17 @@ export interface ParsedNumber {
   percent: boolean;
 }
 
+const UNICODE_HYPHEN_PATTERN = /[\u2010-\u2015\u2212]/g;
 const ISO_DATE_PATTERN = /\b\d{4}-\d{2}-\d{2}\b/g;
-const SLASH_DATE_PATTERN = /\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/g;
+const SLASH_DATE_PATTERN = /\b(?:\d{4}\/\d{1,2}\/\d{1,2}|\d{1,2}\/\d{1,2}\/\d{2,4})\b/g;
 const MONTH_DATE_PATTERN = /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?\b/gi;
+const TICKER_SYMBOL_PATTERN = /\b(?:[A-Za-z0-9]{2,}\.[A-Za-z]{1,4}|(?=[A-Z0-9]*[A-Z]{2})(?=[A-Z0-9]*\d)[A-Z0-9]+)\b/g;
 const QUARTER_PATTERN = /\bQ[1-4]\b/gi;
-const LIST_MARKER_PATTERN = /^(\s*)\d+[.)]\s/gm;
+const LIST_MARKER_PATTERN = /(^|[ \t])\d{1,2}[.)](?=[ \t])/gm;
 const NUMBER_PATTERN = /-?\$?\d[\d,]*(?:\.\d+)?(?:\s*(?:%|percent\b))?/gi;
 
 function parseNumberToken(raw: string): ParsedNumber | null {
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().replace(/[.,;:!?]+$/, "");
   const percent = /%\s*$|percent$/i.test(trimmed);
   const numeric = trimmed
     .replace(/,/g, "")
@@ -36,11 +38,13 @@ function parseNumberToken(raw: string): ParsedNumber | null {
 
 function stripNonClaimNumbers(text: string): string {
   return text
+    .replace(UNICODE_HYPHEN_PATTERN, "-")
     .replace(ISO_DATE_PATTERN, " ")
     .replace(SLASH_DATE_PATTERN, " ")
     .replace(MONTH_DATE_PATTERN, " ")
+    .replace(TICKER_SYMBOL_PATTERN, " ")
     .replace(QUARTER_PATTERN, " ")
-    .replace(LIST_MARKER_PATTERN, " ");
+    .replace(LIST_MARKER_PATTERN, "$1 ");
 }
 
 export function extractNumbers(text: string): ParsedNumber[] {
