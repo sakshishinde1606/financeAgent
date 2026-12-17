@@ -6,13 +6,14 @@ import WatchlistPanel, { WatchlistBell } from "./WatchlistPanel";
 import {
   Search, Loader2, CheckCircle2, Circle,
   AlertTriangle, LayoutGrid, RefreshCw, X,
-  TrendingUp, TrendingDown, Minus, ArrowRight, BarChart3, Activity
+  TrendingUp, TrendingDown, Minus, ArrowRight, BarChart3, Activity, Bot
 } from "lucide-react";
 import { AreaChart, Area, ResponsiveContainer, YAxis } from "recharts";
 import { AnalysisResult } from "./types";
 import PortfolioView from "./PortfolioView";
 import SectorDashboard from "./SectorDashboard";
 import PerformanceView from "./PerformanceView";
+import AgentChat from "./AgentChat";
 // ─── Palette ────────────────────────────────
 const P = {
   green: "#3ecf8e",
@@ -359,7 +360,7 @@ async function fetchAnalysis(query: string): Promise<AnalysisResult> {
 
 // ─── Main ─────────────────────────────────────
 export default function Home() {
-  const [view, setView] = useState<"search"|"loading"|"dashboard"|"portfolio"|"sector"|"performance">("search");
+  const [view, setView] = useState<"search"|"loading"|"dashboard"|"portfolio"|"sector"|"performance"|"agent">("search");
   const [query, setQuery] = useState("");
   const [step, setStep] = useState(0);
   const [data, setData] = useState<AnalysisResult|null>(null);
@@ -493,6 +494,20 @@ export default function Home() {
   }}>
   <BarChart3 style={{ width: 14, height: 14 }} />
   Sectors
+</button>
+            <button
+  onClick={() => setView(v => v === "agent" ? (data ? "dashboard" : "search") : "agent")}
+  style={{
+    display: "flex", alignItems: "center", gap: 7,
+    padding: "7px 14px", borderRadius: 10, cursor: "pointer",
+    fontFamily: "'Syne', sans-serif", fontWeight: 700, fontSize: 12,
+    background: view === "agent" ? "rgba(62,207,142,0.12)" : "rgba(255,255,255,0.04)",
+    border: `1px solid ${view === "agent" ? "rgba(62,207,142,0.3)" : "rgba(255,255,255,0.07)"}`,
+    color: view === "agent" ? P.green : P.dim,
+    transition: "all 0.2s"
+  }}>
+  <Bot style={{ width: 14, height: 14 }} />
+  Ask the Agent
 </button>
             <button
   onClick={() => setView(v => v === "performance" ? (data ? "dashboard" : "search") : "performance")}
@@ -1043,6 +1058,11 @@ export default function Home() {
           {view==="performance" && (
             <motion.div key="performance" initial={{opacity:0,y:12}} animate={{opacity:1,y:0}} exit={{opacity:0,y:-12}} style={{width:"100%"}}>
               <PerformanceView />
+            </motion.div>
+          )}
+          {view==="agent" && (
+            <motion.div key="agent" initial={{opacity:0,y:12}} animate={{opacity:1,y:0}} exit={{opacity:0,y:-12}} style={{width:"100%"}}>
+              <AgentChat />
             </motion.div>
           )}
         </AnimatePresence>
