@@ -36,6 +36,21 @@ async function createTables() {
   `;
 
   await sql`
+    CREATE TABLE IF NOT EXISTS signal_outcomes (
+      id             SERIAL PRIMARY KEY,
+      score_id       INTEGER REFERENCES score_history(id) ON DELETE CASCADE,
+      ticker         TEXT    NOT NULL,
+      score          INTEGER NOT NULL,
+      horizon_days   INTEGER NOT NULL,
+      entry_price    REAL,
+      exit_price     REAL,
+      forward_return REAL,
+      evaluated_at   TIMESTAMPTZ DEFAULT NOW(),
+      UNIQUE(score_id, horizon_days)
+    )
+  `;
+
+  await sql`
     CREATE TABLE IF NOT EXISTS watchlist (
       id         SERIAL PRIMARY KEY,
       ticker     TEXT NOT NULL UNIQUE,
@@ -92,6 +107,10 @@ export interface ScoreRecord {
   macd_status: string | null; finbert: number | null; // legacy name for lexicon sentiment score
   anomaly: number; recorded_at: string;
 }
+
+export interface PendingScoreRecord { id: number; ticker: string; score: number; live_price: number; recorded_at: string | Date; existing_horizons: number[] | null; }
+
+export interface SignalOutcomeRecord { score_id: number; ticker: string; score: number; horizon_days: number; forward_return: number; recorded_at: string | Date; }
 
 export interface Alert {
   id: number; ticker: string; alert_type: AlertType;
@@ -151,6 +170,97 @@ export async function pruneOld(days = 90) {
 }
 
 // ── Watchlist ──────────────────────────────────────────────
+export async function getPendingScoreRows(limitTickers = 25): Promise<PendingScoreRecord[]> {
+  await initDb();
+  const result = await sql`
+    WITH pending AS (
+      SELECT sh.id, sh.ticker, sh.score, sh.live_price, sh.recorded_at
+      FROM score_history sh
+      WHERE sh.live_price IS NOT NULL
+        AND sh.live_price > 0
+        AND (
+          SELECT COUNT(*)
+          FROM signal_outcomes so
+          WHERE so.score_id = sh.id
+            AND so.horizon_days IN (1, 5, 20)
+        ) < 3
+    ),
+    tickers AS (
+      SELECT DISTINCT ticker
+      FROM pending
+      ORDER BY ticker
+      LIMIT ${limitTickers}
+    )
+    SELECT
+      p.id,
+      p.ticker,
+      p.score,
+      p.live_price,
+      p.recorded_at,
+      COALESCE(
+        (
+          SELECT array_agg(so.horizon_days)
+          FROM signal_outcomes so
+          WHERE so.score_id = p.id
+            AND so.horizon_days IN (1, 5, 20)
+        ),
+        ARRAY[]::INTEGER[]
+      ) AS existing_horizons
+    FROM pending p
+    JOIN tickers t ON t.ticker = p.ticker
+    ORDER BY p.ticker, p.recorded_at ASC
+  `;
+  return result.rows as PendingScoreRecord[];
+}
+
+export async function insertSignalOutcome(data: {
+  score_id: number;
+  ticker: string;
+  score: number;
+  horizon_days: number;
+  entry_price: number;
+  exit_price: number;
+  forward_return: number;
+}): Promise<boolean> {
+  await initDb();
+  const result = await sql`
+    INSERT INTO signal_outcomes (
+      score_id, ticker, score, horizon_days, entry_price, exit_price, forward_return
+    )
+    VALUES (
+      ${data.score_id}, ${data.ticker.toUpperCase()}, ${data.score}, ${data.horizon_days},
+      ${data.entry_price}, ${data.exit_price}, ${data.forward_return}
+    )
+    ON CONFLICT (score_id, horizon_days) DO NOTHING
+    RETURNING id
+  `;
+  return result.rows.length > 0;
+}
+
+export async function getSignalOutcomes(horizonDays: number, since?: string): Promise<SignalOutcomeRecord[]> {
+  await initDb();
+  const sinceStart = since ? `${since}T00:00:00.000Z` : null;
+  const result = since
+    ? await sql`
+        SELECT so.score_id, so.ticker, so.score, so.horizon_days, so.forward_return, sh.recorded_at
+        FROM signal_outcomes so
+        JOIN score_history sh ON sh.id = so.score_id
+        WHERE so.horizon_days = ${horizonDays}
+          AND so.forward_return IS NOT NULL
+          AND sh.recorded_at >= ${sinceStart}::timestamptz
+        ORDER BY sh.recorded_at DESC
+      `
+    : await sql`
+        SELECT so.score_id, so.ticker, so.score, so.horizon_days, so.forward_return, sh.recorded_at
+        FROM signal_outcomes so
+        JOIN score_history sh ON sh.id = so.score_id
+        WHERE so.horizon_days = ${horizonDays}
+          AND so.forward_return IS NOT NULL
+        ORDER BY sh.recorded_at DESC
+      `;
+  return result.rows as SignalOutcomeRecord[];
+}
+
 export async function addToWatchlist(ticker: string) {
   await initDb();
   await sql`
