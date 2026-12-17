@@ -4,7 +4,7 @@ import type {
   ChatCompletionMessageParam,
   ChatCompletionMessageToolCall,
 } from "groq-sdk/resources/chat/completions";
-import { executeTool, GROQ_TOOLS } from "@/lib/agent/tools";
+import { AGENT_TOOLS, executeTool, GROQ_TOOLS, type ToolExecution } from "@/lib/agent/tools";
 import { checkGuardrail, type GuardrailResult } from "@/lib/agent/guardrail";
 
 export interface AgentMessage {
@@ -91,6 +91,124 @@ interface StreamedToolCall {
   arguments: string;
 }
 
+interface OrderedToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+interface PreparedToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  execution?: ToolExecution;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function toolFailure(message: string): ToolExecution {
+  return {
+    ok: false,
+    result: { ok: false, error: message },
+    summary: message,
+  };
+}
+
+function prepareToolCall(call: OrderedToolCall): PreparedToolCall {
+  let parsedArgs: unknown;
+  try {
+    parsedArgs = JSON.parse(call.arguments);
+  } catch (error) {
+    return {
+      id: call.id,
+      name: call.name,
+      args: {},
+      execution: toolFailure("Invalid JSON arguments for " + call.name + ": " + errorMessage(error)),
+    };
+  }
+
+  if (!isRecord(parsedArgs)) {
+    return {
+      id: call.id,
+      name: call.name,
+      args: {},
+      execution: toolFailure("Invalid arguments for " + call.name + ": arguments must be a JSON object."),
+    };
+  }
+
+  const tool = AGENT_TOOLS.find((candidate) => candidate.name === call.name);
+  if (!tool) {
+    return {
+      id: call.id,
+      name: call.name,
+      args: parsedArgs,
+      execution: toolFailure("Unknown tool: " + call.name),
+    };
+  }
+
+  const validation = tool.schema.safeParse(parsedArgs);
+  if (!validation.success) {
+    const details = validation.error.issues
+      .map((issue) => (issue.path.length > 0 ? issue.path.join(".") + ": " : "") + issue.message)
+      .join("; ");
+    return {
+      id: call.id,
+      name: call.name,
+      args: parsedArgs,
+      execution: toolFailure("Invalid arguments for " + call.name + ": " + details),
+    };
+  }
+
+  return {
+    id: call.id,
+    name: call.name,
+    args: isRecord(validation.data) ? validation.data : parsedArgs,
+  };
+}
+
+async function runPreparedTool(call: PreparedToolCall): Promise<ToolExecution> {
+  if (call.execution) return call.execution;
+  try {
+    return await executeTool(call.name, call.args);
+  } catch (error) {
+    const message = errorMessage(error);
+    return {
+      ok: false,
+      result: { ok: false, error: "Tool " + call.name + " failed: " + message },
+      summary: "Tool failed: " + message,
+    };
+  }
+}
+
+function createAbortError(): Error {
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function waitForAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(createAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
 export async function* runAgent(
   messages: AgentMessage[],
   options: RunAgentOptions = {}
@@ -172,21 +290,29 @@ export async function* runAgent(
       let content = "";
       const toolCalls = new Map<number, StreamedToolCall>();
 
-      for await (const chunk of stream) {
-        const delta = chunk.choices?.[0]?.delta;
-        if (!delta) continue;
-        if (delta.content) {
-          content += delta.content;
-          yield { type: "token", text: delta.content };
+      try {
+        for await (const chunk of stream) {
+          const delta = chunk.choices?.[0]?.delta;
+          if (!delta) continue;
+          if (delta.content) {
+            content += delta.content;
+            yield { type: "token", text: delta.content };
+          }
+          for (const toolCall of delta.tool_calls ?? []) {
+            const index = toolCall.index ?? 0;
+            const entry = toolCalls.get(index) ?? { id: "", name: "", arguments: "" };
+            if (toolCall.id) entry.id = toolCall.id;
+            if (toolCall.function?.name) entry.name += toolCall.function.name;
+            if (toolCall.function?.arguments) entry.arguments += toolCall.function.arguments;
+            toolCalls.set(index, entry);
+          }
         }
-        for (const toolCall of delta.tool_calls ?? []) {
-          const index = toolCall.index ?? 0;
-          const entry = toolCalls.get(index) ?? { id: "", name: "", arguments: "" };
-          if (toolCall.id) entry.id = toolCall.id;
-          if (toolCall.function?.name) entry.name += toolCall.function.name;
-          if (toolCall.function?.arguments) entry.arguments += toolCall.function.arguments;
-          toolCalls.set(index, entry);
-        }
+      } catch (error) {
+        const reason = timedOut || options.signal?.aborted || controller.signal.aborted
+          ? "Agent timed out before completing the analysis."
+          : "Model stream failed: " + errorMessage(error);
+        yield { type: "error", message: reason };
+        return;
       }
 
       const orderedCalls = Array.from(toolCalls.entries())
@@ -214,4 +340,52 @@ export async function* runAgent(
         function: { name: call.name, arguments: call.arguments },
       }));
       conversation.push({ role: "assistant", content: content || null, tool_calls: assistantToolCalls });
+
+      const preparedCalls = orderedCalls.map(prepareToolCall);
+      for (const call of preparedCalls) {
+        yield { type: "tool_call", name: call.name, args: call.args };
+      }
+
+      let executions: ToolExecution[];
+      try {
+        executions = await waitForAbort(
+          Promise.all(preparedCalls.map((call) => runPreparedTool(call))),
+          controller.signal
+        );
+      } catch (error) {
+        const reason = timedOut || options.signal?.aborted || controller.signal.aborted
+          ? "Agent timed out before completing the analysis."
+          : "Tool execution failed: " + errorMessage(error);
+        yield { type: "error", message: reason };
+        return;
+      }
+
+      for (let index = 0; index < preparedCalls.length; index++) {
+        const call = preparedCalls[index];
+        const execution = executions[index];
+        conversation.push({
+          role: "tool",
+          tool_call_id: call.id,
+          content: serializeToolResult(call.name, execution.result),
+        });
+        toolResults.push(execution.result);
+        toolsUsed.push(call.name);
+        yield {
+          type: "tool_result",
+          name: call.name,
+          ok: execution.ok,
+          summary: execution.summary,
+        };
+      }
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  yield {
+    type: "error",
+    message: "Agent reached the maximum iteration limit (" + maxIterations + ") without a final answer.",
+  };
+}
 
