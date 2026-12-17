@@ -25,14 +25,14 @@ const yahooFinance = new YahooFinance({ suppressNotices: ["yahooSurvey"], versio
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
-interface MLTelemetry {
+export interface MLTelemetry {
   feature_importance_ranking: string[];
   lexicon_sentiment_score: number;
   prob_up: number | null;
   anomaly_flag: boolean;
 }
 
-interface QuantData {
+export interface QuantData {
   ticker: string;
   live_price: number;
   composite_sentiment_score: number;
@@ -321,7 +321,7 @@ async function fetchNews(query: string): Promise<string> {
 // ---------------------------------------------------------------------------
 // Python quant engine fetch
 // ---------------------------------------------------------------------------
-type QuantFetchOutcome =
+export type QuantFetchOutcome =
   | { ok: true; data: QuantData }
   | { ok: false; status: number; error: string; details?: string };
 
@@ -341,7 +341,7 @@ function parseEngineErrorBody(body: string, status: number): string {
   return body.trim() || `Quant engine returned HTTP ${status}`;
 }
 
-async function fetchQuantData(assetTicker: string, newsContext: string): Promise<QuantFetchOutcome> {
+export async function fetchQuantData(assetTicker: string, newsContext: string): Promise<QuantFetchOutcome> {
   const fallback: QuantData = {
     ticker: assetTicker,
     live_price: 0,
@@ -428,6 +428,54 @@ async function fetchQuantData(assetTicker: string, newsContext: string): Promise
     const details = err instanceof Error ? err.message : String(err);
     console.error("FastAPI engine unreachable for ticker " + assetTicker + ":", err);
     return { ok: false, status: 502, error: "Quant engine error", details };
+  }
+}
+
+export interface NewsItem {
+  title: string;
+  snippet: string;
+  url: string;
+}
+
+export async function searchNews(query: string, maxResults = 5): Promise<NewsItem[]> {
+  const newsSearch = await tvly.search(query, { topic: "news", days: 7, maxResults });
+  return newsSearch.results.slice(0, maxResults).map((res) => ({
+    title: res.title,
+    snippet: res.content,
+    url: res.url,
+  }));
+}
+
+export type MacroFetchOutcome =
+  | { ok: true; data: QuantData["macro_telemetry"] }
+  | { ok: false; status: number; error: string; details?: string };
+
+export async function fetchMacroTelemetry(): Promise<MacroFetchOutcome> {
+  try {
+    const response = await fetch(PYTHON_ENGINE_URL + "/api/v1/macro", {
+      method: "GET",
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) {
+      const body = await response.text();
+      return { ok: false, status: 502, error: "Quant engine macro error", details: parseEngineErrorBody(body, response.status) };
+    }
+    const raw = await response.json();
+    return {
+      ok: true,
+      data: {
+        us_10y_yield: raw.us_10y_yield,
+        vix_close: raw.vix_close,
+        dxy: raw.dxy,
+        dxy_regime: raw.dxy_regime,
+        put_call_ratio: raw.put_call_ratio,
+        options_regime: raw.options_regime,
+        liquidity_regime: raw.liquidity_regime,
+        volatility_regime: raw.volatility_regime,
+      },
+    };
+  } catch (err) {
+    return { ok: false, status: 502, error: "Quant engine macro error", details: err instanceof Error ? err.message : String(err) };
   }
 }
 

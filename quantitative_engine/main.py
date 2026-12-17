@@ -693,6 +693,17 @@ async def model_info():
     }
 
 
+@app.get("/api/v1/macro")
+async def macro_telemetry():
+    macro = get_macro_regime_telemetry()
+    options_data = get_options_put_call_ratio()
+    return sanitize_for_json({
+        **macro,
+        "put_call_ratio": options_data["put_call_ratio"],
+        "options_regime": options_data["options_regime"],
+    })
+
+
 @app.post("/api/v1/analyze")
 async def analyze_asset(body: AnalyzeRequest):
     try:

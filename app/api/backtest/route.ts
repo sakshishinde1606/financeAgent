@@ -1,6 +1,5 @@
-﻿import { NextRequest, NextResponse } from "next/server";
-
-const PYTHON_ENGINE_URL = process.env.PYTHON_ENGINE_URL ?? "http://127.0.0.1:8000";
+import { NextRequest, NextResponse } from "next/server";
+import { runBacktest } from "@/lib/backtest";
 
 // POST /api/backtest
 // Proxies the technical-only backtest request to the Python engine.
@@ -13,30 +12,21 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "ticker is required" }, { status: 400 });
     }
 
-    const upstream = await fetch(`${PYTHON_ENGINE_URL}/api/v1/backtest`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ticker,
-        start_date: body.start_date ?? "2018-01-01",
-        end_date: body.end_date ?? null,
-        upper_threshold: body.upper_threshold ?? 60,
-        cost_bps: body.cost_bps ?? 10,
-      }),
-      signal: AbortSignal.timeout(60000),
+    const outcome = await runBacktest({
+      ticker,
+      start_date: body.start_date ?? "2018-01-01",
+      end_date: body.end_date ?? null,
+      upper_threshold: body.upper_threshold ?? 60,
+      cost_bps: body.cost_bps ?? 10,
     });
 
-    const data = await upstream.json().catch(() => ({}));
-    if (!upstream.ok) {
-      return NextResponse.json(
-        { error: data?.detail || data?.error || "Backtest failed" },
-        { status: upstream.status }
-      );
+    if (!outcome.ok) {
+      return NextResponse.json({ error: outcome.error }, { status: outcome.status });
     }
 
-    return NextResponse.json(data);
+    return NextResponse.json(outcome.data);
   } catch (err) {
-    console.error("[backtest] error:", err);
+    console.error("[backtest] route error:", err);
     return NextResponse.json(
       { error: err instanceof Error ? err.message : String(err) },
       { status: 500 }
